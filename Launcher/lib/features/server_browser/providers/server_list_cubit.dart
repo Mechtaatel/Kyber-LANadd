@@ -27,11 +27,9 @@ class ServerListCubit extends Cubit<ServerListState> {
   List<Server>? _servers;
   String? _warning;
 
-  final bool browseLan;
-  bool get localOnly => browseLan || LanMode.enabled;
+  bool get localOnly => LanMode.enabled;
 
   ServerListCubit({
-    this.browseLan = false,
     LanDiscovery discovery = const LanDiscovery(),
   }) : _discovery = discovery,
        super(const ServerListInitial()) {
@@ -42,7 +40,7 @@ class ServerListCubit extends Cubit<ServerListState> {
 
     _updateTimer = Timer.periodic(const Duration(seconds: 40), (timer) {
       final route = router.routeInformationProvider.value.uri.toString();
-      if (!browseLan && !route.startsWith('/home')) {
+      if (!localOnly && !route.startsWith('/home')) {
         _needsUpdate = true;
         return;
       }
@@ -152,7 +150,7 @@ class ServerListCubit extends Cubit<ServerListState> {
             Server(
               id: 'offline:${entry.key}',
               name: entry.value,
-              ip: endpoint.address.address,
+              ip: endpoint.host,
               port: endpoint.port,
               region: 'LAN',
             );
@@ -409,7 +407,9 @@ class ServerListCubit extends Cubit<ServerListState> {
         final info = element.serverInfo;
         return !info.name.toLowerCase().contains(query) &&
             !info.creator.toLowerCase().contains(query) &&
-            !(info.isLan && '${info.ip}:${info.port}'.contains(query));
+            !(info.isLan &&
+                (info.directAddress.contains(query) ||
+                    '${info.ip}:${info.port}'.contains(query)));
       });
     }
 

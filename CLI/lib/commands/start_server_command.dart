@@ -13,7 +13,7 @@ import 'package:kyber_cli/models/maxima_instance.dart';
 import 'package:kyber_cli/utils/collection_helper.dart';
 import 'package:kyber_cli/utils/env_helper.dart';
 import 'package:kyber_cli/utils/extensions/server_mod_extension.dart';
-import 'package:kyber_cli/utils/kyber_grpc_server.dart';
+import 'package:kyber_cli/utils/game_session.dart';
 import 'package:kyber_cli/utils/mod_helper.dart';
 import 'package:kyber_cli/utils/services/level_declaration_service.dart';
 import 'package:kyber_cli/utils/types/raw_mods.dart';
@@ -22,11 +22,8 @@ import 'package:kyber_collection/kyber_collection.dart';
 import 'package:mason_logger/mason_logger.dart';
 import 'package:path/path.dart';
 
-const _denuvoLogPrefix = 'Got Denuvo Token: ';
-
 class StartServerCommand extends Command<int> {
-  StartServerCommand({required Logger logger, required this.logStream})
-    : _logger = logger {
+  StartServerCommand({required Logger logger}) : _logger = logger {
     argParser
       ..addFlag('show-console', help: 'Shows the Kyber console window.')
       ..addFlag(
@@ -51,7 +48,11 @@ class StartServerCommand extends Command<int> {
         help: 'Game and discovery UDP port (KYBER_SERVER_PORT, default 25200).',
       )
       ..addOption('server-name', abbr: 'n', help: 'Specify the server name')
-      ..addOption('server-password', abbr: 'p', help: 'Specify the server name')
+      ..addOption(
+        'server-password',
+        abbr: 'p',
+        help: 'Specify the server password',
+      )
       ..addOption('server-description', help: 'Specify the server description')
       ..addOption(
         'max-players',
@@ -117,7 +118,6 @@ class StartServerCommand extends Command<int> {
         help: 'Specify the branch to use for the Kyber module',
         valueHelp: 'branch',
       )
-      ..addOption('offer-id', help: 'Specify the offer ID')
       ..addOption('interface-port', valueHelp: '9000');
   }
 
@@ -129,7 +129,6 @@ class StartServerCommand extends Command<int> {
   String get name => 'start_server';
 
   final Logger _logger;
-  final Stream<LogEntry> logStream;
 
   @override
   Future<int> run() async {
@@ -203,50 +202,52 @@ class StartServerCommand extends Command<int> {
     final modulePath = argResults?['module-path'] as String?;
     EnvHelper.setPath(modulePath);
 
-    late String playerName;
     final loginCredentials = argResults?['credentials'] as String?;
+    final suppliedToken =
+        (argResults?['token'] as String? ?? Platform.environment['KYBER_TOKEN'])
+            ?.trim();
+    final String playerName;
     (String, String)? credentials;
-    _logger.info(
-      loginCredentials == null
-          ? 'Starting EA login flow...'
-          : 'EA credentials supplied; game license has not been verified yet.',
-    );
-    try {
-      if (loginCredentials == null) {
+    String? eaAccountId;
+    if (loginCredentials == null) {
+      try {
         final player = await loginFlow();
         playerName = player.displayName;
-      } else {
-        final separator = loginCredentials.indexOf(':');
-        if (separator <= 0 || separator == loginCredentials.length - 1) {
-          _logger.err('Invalid credentials format. Use persona:password');
-          return ExitCode.usage.code;
-        }
-        credentials = (
-          loginCredentials.substring(0, separator),
-          loginCredentials.substring(separator + 1),
-        );
+        eaAccountId = player.id;
+        _logger.success('Logged in as $playerName.');
+      } on Object {
+        _logger.err('EA login failed. Check your account and try again.');
+        return ExitCode.unavailable.code;
       }
-    } catch (e) {
-      if (e is PanicException || e is AnyhowException) {
-        final err = e is PanicException
-            ? e.message
-            : (e as AnyhowException).message;
-        if (err.contains('unknown variant `NO_SUCH_USER`')) {
-          _logger.err('Login failed: The specified user does not exist');
-        } else {
-          _logger.err('Login failed: $err');
-        }
+    } else {
+      final separator = loginCredentials.indexOf(':');
+      if (separator <= 0 || separator == loginCredentials.length - 1) {
+        _logger.err('Invalid credentials format. Use persona:password.');
         return ExitCode.usage.code;
       }
-
-      _logger.err('Login failed: $e');
-      return ExitCode.usage.code;
+      credentials = (
+        loginCredentials.substring(0, separator),
+        loginCredentials.substring(separator + 1),
+      );
+      // Maxima validates these credentials during the launch/license request.
+      // An email is not a public persona name.
+      playerName = credentials.$1.contains('@') ? serverName : credentials.$1;
+      if (!lanOnly && (suppliedToken == null || suppliedToken.isEmpty)) {
+        _logger.err(
+          'Set --token or KYBER_TOKEN when hosting online with --credentials.',
+        );
+        return ExitCode.usage.code;
+      }
     }
 
-    if (loginCredentials == null) {
-      _logger.success('Logged in as $playerName.');
+    final moduleFile = absolute(
+      modulePath ?? FileHelper.getModuleDirectory().path,
+      'Kyber.dll',
+    );
+    if (!File(moduleFile).existsSync()) {
+      _logger.err('Kyber module does not exist: $moduleFile');
+      return ExitCode.noInput.code;
     }
-    _logger.info('Starting game...');
 
     final mapRotation = <LevelSetup>[];
     if (argResults?['rotation-file'] != null ||
@@ -321,74 +322,66 @@ class StartServerCommand extends Command<int> {
       await CollectionHelper().useCollection(collectionFile);
     }
 
-    late String kToken;
-    if (lanOnly) {
-      kToken = '';
-    } else if (argResults?['token'] != null) {
-      kToken = argResults?['token'] as String;
-    } else {
-      try {
-        final authToken = await getAuthToken();
-        final resp = await sl.get<KyberGRPCService>().login(authToken);
-        kToken = resp.token;
-      } catch (e) {
-        if (e is GrpcError &&
-            (e.code == StatusCode.unauthenticated ||
-                e.code == StatusCode.permissionDenied)) {
-          _logger.err('Kyber Login Error: ${e.message}');
-        } else {
-          _logger.err('Failed to fetch Kyber auth token: $e');
-        }
-        return ExitCode.usage.code;
+    final service = sl.get<KyberGRPCService>();
+    final String kToken;
+    try {
+      kToken = lanOnly
+          ? ''
+          : suppliedToken ??
+                await service
+                    .getAuthToken(await getAuthToken())
+                    .timeout(const Duration(seconds: 10));
+      if (!lanOnly && kToken.isEmpty) {
+        throw StateError('Empty Kyber auth token');
       }
+    } on Object catch (error) {
+      final reason = error is GrpcError ? error.codeName : error.runtimeType;
+      _logger.err('Could not authenticate with Kyber: $reason');
+      return ExitCode.unavailable.code;
     }
-
-    sl.get<KyberGRPCService>().token = kToken;
+    service.token = kToken;
+    Env.set('KYBER_API_TOKEN', kToken);
 
     final hostPings = <KyberProxy>[];
     final measuring = lanOnly ? null : _measureHostProxies(hostPings);
+    final licenseId =
+        !lanOnly &&
+            eaAccountId != null &&
+            RegExp(r'^\d+$').hasMatch(eaAccountId)
+        ? 'ea_${eaAccountId}_file'
+        : null;
 
-    final userId = _stableStringHash(credentials?.$1 ?? '');
-    final licenseId = '${userId}_file';
-    final denuvoId = '${userId}_denuvo';
-
-    final existingToken = lanOnly ? null : await _fetchLicense(id: denuvoId);
-    if (existingToken != null) {
-      _logger.info('Found existing Denuvo token, using it...');
-      Env.set('MAXIMA_DENUVO_TOKEN', existingToken);
+    // Store only the file for a verified EA account. Denuvo tokens stay within
+    // Maxima and never pass through the CLI's logs or remote cache.
+    if (licenseId != null && Platform.isLinux) {
+      await _fetchLicense(licenseId);
     }
 
-    Env.delete('KYBER_HIDE_CONSOLE');
-    final showConsole = argResults?['show-console'] as bool?;
-    if (showConsole != null && showConsole) {
+    if (argResults?['show-console'] == true) {
+      Env.delete('KYBER_HIDE_CONSOLE');
+      Env.delete('KYBER_HIDE_CONSOLE_WINDOW');
+    } else {
       Env.set('KYBER_HIDE_CONSOLE', '1');
     }
 
-    Env.set('KYBER_API_TOKEN', kToken);
-
-    final noDedicated = argResults?['no-dedicated'] as bool? ?? false;
-    if (noDedicated) {
-      Env.delete('KYBER_DEDICATED_SERVER');
-    } else {
+    final dedicated = argResults?['no-dedicated'] != true;
+    if (dedicated) {
       Env.set('KYBER_DEDICATED_SERVER', '1');
+    } else {
+      Env.delete('KYBER_DEDICATED_SERVER');
     }
 
-    final kyberPort =
-        argResults?['interface-port'] as String? ??
-        (await KyberNetworkHelper.findAvailablePort()).toString();
-    Env.set('KYBER_INTERFACE_PORT', kyberPort);
-    Env.set('KYBER_API_HOSTNAME', sl.get<KyberGRPCService>().host);
-    Env.set('KYBER_HTTP_HOSTNAME', sl.get<KyberGRPCService>().httpHostname);
-
-    if (!lanOnly) await _fetchLicense(id: licenseId, isFile: true);
-
-    logStream.listen((event) {
-      switch (event.msg) {
-        case final String msg when event.msg.startsWith(_denuvoLogPrefix):
-          final token = msg.substring(_denuvoLogPrefix.length);
-          if (!lanOnly) _uploadLicense(id: denuvoId, data: token);
-      }
-    });
+    final selectedPort = argResults?['interface-port'] as String?;
+    final interfacePort = selectedPort == null
+        ? await KyberNetworkHelper.findAvailablePort()
+        : int.tryParse(selectedPort);
+    if (interfacePort == null || interfacePort < 1 || interfacePort > 65535) {
+      _logger.err('Interface port must be between 1 and 65535.');
+      return ExitCode.usage.code;
+    }
+    Env.set('KYBER_INTERFACE_PORT', interfacePort.toString());
+    Env.set('KYBER_API_HOSTNAME', service.host);
+    Env.set('KYBER_HTTP_HOSTNAME', service.httpHostname);
 
     final rawModsPath = argResults?['raw-mods'] as String?;
     ModData? modData;
@@ -514,10 +507,6 @@ class StartServerCommand extends Command<int> {
       );
     }
 
-    sl
-      ..registerSingleton<LevelDeclarationService>(LevelDeclarationService())
-      ..get<LevelDeclarationService>().set(modEntries);
-
     var startupCommands = <String>[];
     if (argResults?['startup-commands'] != null) {
       final file = File(argResults?['startup-commands'] as String);
@@ -529,248 +518,215 @@ class StartServerCommand extends Command<int> {
       startupCommands = file.readAsLinesSync();
     }
 
-    _logger.info('Kyber is listening on port $kyberPort');
-
-    final server = KyberGRPCServer();
-    await server.start();
-
-    server.setInitializeRequest(
-      InitializeRequest(
-        modData: modData,
-        startupCommands: startupCommands,
-        startServer: StartServerRequest(
-          port: port,
-          lanOnly: lanOnly,
-          password:
-              (Platform.environment['KYBER_SERVER_PASSWORD'] ??
-                      argResults?['server-password'])
-                  as String?,
-          description:
-              (Platform.environment['KYBER_SERVER_DESCRIPTION'] ??
-                      argResults?['server-description'])
-                  as String?,
-          mapRotation: mapRotation.isNotEmpty
-              ? mapRotation
-              : [
-                  LevelSetup(
-                    map:
-                        argResults?['map'] as String? ??
-                        'S5_1/Levels/MP/Geonosis_01/Geonosis_01',
-                    mode:
-                        argResults?['mode'] as String? ??
-                        'HeroesVersusVillains',
-                  ),
-                ],
-          maxPlayers: maxPlayers,
-          maxSpectators: maxSpectators,
-          hostName: playerName,
-          name: serverName,
-        ),
+    final request = InitializeRequest(
+      modData: modData,
+      startupCommands: startupCommands,
+      startServer: StartServerRequest(
+        port: port,
+        lanOnly: lanOnly,
+        password:
+            (Platform.environment['KYBER_SERVER_PASSWORD'] ??
+                    argResults?['server-password'])
+                as String?,
+        description:
+            (Platform.environment['KYBER_SERVER_DESCRIPTION'] ??
+                    argResults?['server-description'])
+                as String?,
+        mapRotation: mapRotation.isNotEmpty
+            ? mapRotation
+            : [
+                LevelSetup(
+                  map:
+                      argResults?['map'] as String? ??
+                      'S5_1/Levels/MP/Geonosis_01/Geonosis_01',
+                  mode:
+                      argResults?['mode'] as String? ?? 'HeroesVersusVillains',
+                ),
+              ],
+        maxPlayers: maxPlayers,
+        maxSpectators: maxSpectators,
+        hostName: playerName,
+        name: serverName,
       ),
     );
 
-    late int pid;
+    sl
+      ..registerSingleton<LevelDeclarationService>(LevelDeclarationService())
+      ..get<LevelDeclarationService>().set(modEntries);
+
     final inheritedMeta = Platform.environment['KYBER_SERVER_META'];
     var publishedPings = false;
     try {
-      if (measuring != null) {
-        // Measurements run alongside setup. A slow relay must not hold up hosting.
-        await measuring.timeout(const Duration(seconds: 1), onTimeout: () {});
-        if (hostPings.isNotEmpty) {
-          Env.set(
-            'KYBER_SERVER_META',
-            KyberProxy.hostMetadata(
-              inheritedMeta ?? '',
-              hostPings,
-            ),
-          );
-          publishedPings = true;
-        }
-      }
-      pid = await startGame(
-        gameSlug: 'star-wars-battlefront-2',
-        gamePathOverride: argResults?['game-path'] as String?,
-        gameArgs: [],
-        user: credentials?.$1,
-        pass: credentials?.$2,
-      );
-    } on AnyhowException catch (e) {
-      if (!e.message.contains('NO_SUCH_USER')) rethrow;
-      _logger.err(
-        'EA rejected the game-license request (NO_SUCH_USER). Check the '
-        'EA email/persona in MAXIMA_CREDENTIALS and that this account owns '
-        'Battlefront II. LAN mode still requires EA licensing.',
-      );
-      return ExitCode.usage.code;
-    } finally {
-      if (publishedPings) {
-        if (inheritedMeta == null) {
-          Env.delete('KYBER_SERVER_META');
-        } else {
-          Env.set('KYBER_SERVER_META', inheritedMeta);
-        }
-      }
-    }
-
-    final moduleDir = modulePath ?? FileHelper.getModuleDirectory().path;
-    final moduleFile = join(moduleDir, 'Kyber.dll');
-    _logger
-      ..info('Game started with PID: $pid')
-      ..info('Injecting Kyber from $moduleFile');
-
-    await injectKyber(pid: pid, path: moduleFile);
-
-    sl.registerSingleton<MaximaGameInstance>(
-      MaximaGameInstance(
-        pid: pid,
-        isDedicated: true,
-        clientService: .new('', 0),
+      await runGameSession(
+        request: request,
+        launch: () async {
+          if (measuring != null) {
+            await measuring.timeout(
+              const Duration(seconds: 1),
+              onTimeout: () {},
+            );
+            if (hostPings.isNotEmpty) {
+              Env.set(
+                'KYBER_SERVER_META',
+                KyberProxy.hostMetadata(inheritedMeta ?? '', hostPings),
+              );
+              publishedPings = true;
+            }
+          }
+          try {
+            return await startGame(
+              gameSlug: 'star-wars-battlefront-2',
+              gamePathOverride: argResults?['game-path'] as String?,
+              gameArgs: argResults!['game-args'] as List<String>,
+              user: credentials?.$1,
+              pass: credentials?.$2,
+            );
+          } finally {
+            if (publishedPings) {
+              if (inheritedMeta == null) {
+                Env.delete('KYBER_SERVER_META');
+              } else {
+                Env.set('KYBER_SERVER_META', inheritedMeta);
+              }
+            }
+          }
+        },
+        moduleFile: moduleFile,
+        interfacePort: interfacePort,
+        dedicated: dedicated,
         mods: gameplayMods,
+        logger: _logger,
+        onLicenseRequest: licenseId == null || !Platform.isLinux
+            ? null
+            : () => _uploadLicense(licenseId),
+      );
+      return ExitCode.success.code;
+    } on AnyhowException catch (error) {
+      if (error.message.contains('NO_SUCH_USER')) {
+        _logger.err(
+          'EA rejected the license request (NO_SUCH_USER). Check the EA credentials and game ownership.',
+        );
+      } else {
+        _logger.err('Server session failed: ${error.message}');
+      }
+      return ExitCode.software.code;
+    } on Object catch (error) {
+      _logger.err('Server session failed: $error');
+      return ExitCode.software.code;
+    }
+  }
+
+  Uri? _licenseUri(String id) {
+    final endpoint = Platform.environment['KYBER_LICENSE_ENDPOINT'];
+    if (endpoint == null || endpoint.isEmpty) return null;
+    final uri = Uri.parse(endpoint);
+    final region = _getServerRegion();
+    return uri.replace(
+      pathSegments: [
+        ...uri.pathSegments.where((segment) => segment.isNotEmpty),
+        id,
+      ],
+      queryParameters: {
+        ...uri.queryParameters,
+        if (region != null) 'region': region,
+      },
+    );
+  }
+
+  Dio? _licenseClient() {
+    final token = Platform.environment['KYBER_LICENSE_AUTH_TOKEN'];
+    if (token == null || token.isEmpty) return null;
+    const timeout = Duration(seconds: 5);
+    return Dio(
+      BaseOptions(
+        headers: {'Authorization': 'Bearer $token'},
+        connectTimeout: timeout,
+        sendTimeout: timeout,
+        receiveTimeout: timeout,
       ),
     );
-
-    final completion = Completer<void>();
-    lsxGetEventStream(pid: pid).listen(
-      (event) async {
-        if (event == 'RequestLicense') {
-          _logger.info(
-            'Game requested a license; server readiness is not yet confirmed',
-          );
-          if (!lanOnly) await _uploadLicense(id: licenseId);
-        }
-      },
-      onDone: completion.complete,
-      onError: (e) => completion.complete(),
-    );
-
-    await completion.future;
-
-    return ExitCode.success.code;
   }
 
-  Future<String?> _fetchLicense({
-    required String id,
-    bool isFile = false,
-  }) async {
-    final endpoint = Platform.environment['KYBER_LICENSE_ENDPOINT'];
-    final authToken = Platform.environment['KYBER_LICENSE_AUTH_TOKEN'];
-    if (endpoint == null || authToken == null) {
-      return null;
+  File _licenseFile() {
+    final environment = Platform.environment;
+    final userHome = environment['HOME'];
+    final dataHome =
+        environment['XDG_DATA_HOME'] ??
+        (userHome == null ? null : join(userHome, '.local', 'share'));
+    if (dataHome == null || dataHome.isEmpty) {
+      throw StateError(
+        'Set XDG_DATA_HOME or HOME to locate the Maxima Wine prefix.',
+      );
     }
+    final prefix = join(dataHome, 'maxima', 'wine', 'prefix');
+    return File(
+      join(
+        prefix,
+        'drive_c',
+        'ProgramData',
+        'Electronic Arts',
+        'EA Services',
+        'License',
+        '1035052.dlf',
+      ),
+    );
+  }
 
-    _logger.info('Fetching license from $endpoint');
-
-    final dio = Dio();
-    dio.options.headers['Authorization'] = 'Bearer $authToken';
-
-    final metaData = Platform.environment['KYBER_SERVER_META'];
-    final regionId = switch (metaData) {
-      final String m when m.isNotEmpty => '?region=${_getServerRegion()}',
-      _ => '',
-    };
-
+  Future<void> _fetchLicense(String id) async {
+    final client = _licenseClient();
+    if (client == null) return;
     try {
-      final response = await dio.get<List<int>>(
-        '$endpoint/$id$regionId',
+      final uri = _licenseUri(id);
+      if (uri == null) return;
+      final response = await client.getUri<List<int>>(
+        uri,
         options: Options(responseType: ResponseType.bytes),
       );
-
-      if (response.statusCode == 200) {
-        final licenseData = response.data!;
-
-        if (!isFile) {
-          final licenseString = utf8.decode(licenseData);
-          _logger.success('License fetched successfully');
-          return licenseString;
-        }
-
-        const licensePath =
-            '~/.local/share/maxima/wine/prefix/drive_c/ProgramData/Electronic Arts/EA Services/License/1035052.dlf';
-        File(licensePath.replaceFirst('~', Platform.environment['HOME']!))
-          ..createSync(recursive: true)
-          ..writeAsBytesSync(licenseData);
-        _logger.success('License fetched and saved to $licensePath');
-      } else {
-        _logger.err(
-          'Failed to fetch license: ${response.statusCode} ${response.statusMessage}',
-        );
+      final payload = response.data;
+      if (payload == null || payload.isEmpty) return;
+      final file = _licenseFile();
+      await file.parent.create(recursive: true);
+      await file.writeAsBytes(payload, flush: true);
+      _logger.info('Loaded a cached EA license for the signed-in account.');
+    } on DioException catch (error) {
+      if (error.response?.statusCode != 404) {
+        _logger.warn('EA license cache download failed (${error.type.name}).');
       }
-    } on DioException catch (e) {
-      if (e.response?.statusCode == 404) {
-        _logger.err('License not found on server');
-        return null;
-      }
-
-      rethrow;
-    } catch (e) {
-      _logger.err('Error fetching license: $e');
+    } on Object catch (error) {
+      _logger.warn(
+        'Could not restore a cached EA license (${error.runtimeType}).',
+      );
+    } finally {
+      client.close(force: true);
     }
-    return null;
   }
 
-  Future<void> _uploadLicense({required String id, String? data}) async {
-    final endpoint = Platform.environment['KYBER_LICENSE_ENDPOINT'];
-    final authToken = Platform.environment['KYBER_LICENSE_AUTH_TOKEN'];
-    if (endpoint == null || authToken == null) {
-      return;
-    }
-
-    _logger.info('Uploading Denuvo token to license server...');
-
-    final dio = Dio();
-    dio.options.headers['Authorization'] = 'Bearer $authToken';
-
-    final licenseData = switch (data) {
-      final String d when d.isNotEmpty => utf8.encode(d),
-      _ => () {
-        if (!Platform.isLinux) {
-          return <int>[];
-        }
-
-        const licensePath =
-            '~/.local/share/maxima/wine/prefix/drive_c/ProgramData/Electronic Arts/EA Services/License/1035052.dlf';
-        final licenseFile = File(
-          licensePath.replaceFirst('~', Platform.environment['HOME']!),
-        );
-        if (!licenseFile.existsSync()) {
-          throw Exception('License file not found at $licensePath');
-        }
-
-        return licenseFile.readAsBytesSync();
-      }(),
-    };
-
-    if (licenseData.isEmpty) {
-      _logger.err('No license data to upload');
-      return;
-    }
-
-    final metaData = Platform.environment['KYBER_SERVER_META'];
-    final regionId = switch (metaData) {
-      final String m when m.isNotEmpty => '?region=${_getServerRegion()}',
-      _ => '',
-    };
+  Future<void> _uploadLicense(String id) async {
+    final client = _licenseClient();
+    if (client == null) return;
     try {
-      final response = await dio.put<void>(
-        '$endpoint/$id$regionId',
-        data: licenseData,
+      final uri = _licenseUri(id);
+      if (uri == null) return;
+      final file = _licenseFile();
+      if (!await file.exists()) return;
+      final data = await file.readAsBytes();
+      if (data.isEmpty) return;
+      await client.putUri<void>(
+        uri,
+        data: data,
         options: Options(
           headers: {
             Headers.contentTypeHeader: 'application/octet-stream',
-            Headers.contentLengthHeader: licenseData.length,
+            Headers.contentLengthHeader: data.length,
           },
         ),
       );
-
-      if (response.statusCode == 200) {
-        _logger.success('License uploaded successfully');
-      } else {
-        _logger.err(
-          'Failed to upload license: ${response.statusCode} ${response.statusMessage}',
-        );
-      }
-    } catch (e) {
-      _logger.err('Error uploading license: $e');
+    } on DioException catch (error) {
+      _logger.warn('EA license cache upload failed (${error.type.name}).');
+    } on Object catch (error) {
+      _logger.warn('Could not cache EA license (${error.runtimeType}).');
+    } finally {
+      client.close(force: true);
     }
   }
 
@@ -786,31 +742,15 @@ class StartServerCommand extends Command<int> {
     }
   }
 
-  String _getServerRegion() {
-    final metaData = Platform.environment['KYBER_SERVER_METADATA'];
-    if (metaData == null || metaData.isEmpty) {
-      return 'unknown';
+  String? _getServerRegion() {
+    final metadata = Platform.environment['KYBER_SERVER_META'];
+    if (metadata == null) return null;
+    for (final entry in metadata.split(',')) {
+      final separator = entry.indexOf('=');
+      if (separator > 0 && entry.substring(0, separator) == 'pinned_proxy_id') {
+        return entry.substring(separator + 1);
+      }
     }
-
-    try {
-      final data = metaData
-          .split(',')
-          .map((e) => MapEntry(e.split('=').first, e.split('=').last));
-      final map = Map<String, String>.fromEntries(data);
-
-      return map['pinned_proxy_id'] ?? 'unknown';
-    } catch (e) {
-      return 'unknown';
-    }
-  }
-
-  int _stableStringHash(String s) {
-    var hash = 0;
-
-    for (final codeUnit in s.codeUnits) {
-      hash = 31 * hash + codeUnit;
-    }
-
-    return hash & 0x7fffffff;
+    return null;
   }
 }

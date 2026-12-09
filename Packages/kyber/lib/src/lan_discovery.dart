@@ -34,6 +34,8 @@ extension LanServer on Server {
   int? get discoveryPing => int.tryParse(meta['discovery_ping_ms'] ?? '');
   bool get isLanOnly => isLan && meta['lan_only'] == '1';
 
+  String get directAddress => meta['lan_endpoint'] ?? '$ip:$port';
+
   /// Public identity retained separately from an address-based offline join ID.
   String get browserServerId => isLan ? meta['lan_server_id'] ?? id : id;
 
@@ -68,32 +70,91 @@ class PublicServerCache {
   }
 }
 
-/// A single user-entered unicast IPv4 endpoint. Never resolve a hostname or
-/// expand an address into a subnet when the user requests one server.
+/// A saved host name stays intact even if its IPv4 addresses change.
 class ServerEndpoint {
-  const ServerEndpoint._(this.address, this.port);
-  final InternetAddress address;
+  const ServerEndpoint._(this.host, this.port);
+  final String host;
   final int port;
 
+  bool get isLoopback =>
+      host == 'localhost' ||
+      host.endsWith('.localhost') ||
+      InternetAddress.tryParse(host)?.isLoopback == true;
+
+  static final _label = RegExp(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$');
+  static final _numeric = RegExp(r'^\d+$');
+  static bool _unicast(InternetAddress address) =>
+      address.type == InternetAddressType.IPv4 &&
+      address.rawAddress.first > 0 &&
+      address.rawAddress.first < 224;
+
   static ServerEndpoint? tryParse(String input) {
-    final parts = input.trim().split(':');
-    if (parts.length != 2 ||
-        !RegExp(r'^\d{1,3}(\.\d{1,3}){3}$').hasMatch(parts[0]) ||
-        !RegExp(r'^\d{1,5}$').hasMatch(parts[1]))
+    final parts = input.trim().toLowerCase().split(':');
+    if (parts.length > 2 ||
+        (parts.length == 2 && !RegExp(r'^\d{1,5}$').hasMatch(parts.last))) {
       return null;
-    final octets = parts[0].split('.').map(int.parse).toList();
-    final port = int.parse(parts[1]);
-    if (octets.any((n) => n > 255) ||
-        octets.first == 0 ||
-        octets.first >= 224 ||
-        port < 1 ||
-        port > 65535)
+    }
+    final port = parts.length == 1 ? LanDiscovery.port : int.parse(parts.last);
+    if (port < 1 || port > 65535) return null;
+    var host = parts.first;
+    if (host.endsWith('.')) host = host.substring(0, host.length - 1);
+    final labels = host.split('.');
+    if (host.length > 253 || !labels.every(_label.hasMatch)) return null;
+    if (_numeric.hasMatch(labels.last)) {
+      if (labels.length != 4 ||
+          !labels.every((s) => s.length <= 3 && _numeric.hasMatch(s))) {
+        return null;
+      }
+      final octets = labels.map(int.parse).toList();
+      if (octets.any((n) => n > 255)) return null;
+      host = octets.join('.');
+      if (!_unicast(InternetAddress(host))) return null;
+    } else if (InternetAddress.tryParse(host) != null) {
       return null;
-    return ServerEndpoint._(InternetAddress(octets.join('.')), port);
+    }
+    return ServerEndpoint._(host, port);
+  }
+
+  static ServerEndpoint? fromInviteId(String? id) =>
+      id != null && id.startsWith('lan:') ? tryParse(id.substring(4)) : null;
+
+  /// Accept pasted HTTPS invitations even when the redirect service is offline.
+  static ServerEndpoint? fromInput(String input) {
+    final text = input.trim();
+    if (!text.contains('://')) return tryParse(text);
+    var uri = Uri.tryParse(text);
+    if (uri == null) return null;
+    try {
+      if (uri.scheme == 'https' &&
+          uri.authority == 'api.prod.kyber.gg' &&
+          uri.path == '/redirect') {
+        final target = uri.queryParameters['target'];
+        if (target == null) return null;
+        uri = Uri.tryParse('kl://$target');
+      }
+      if (uri == null ||
+          uri.scheme != 'kl' ||
+          uri.authority != 'join_server' ||
+          (uri.path.isNotEmpty && uri.path != '/'))
+        return null;
+      return fromInviteId(uri.queryParameters['server_id']);
+    } on FormatException {
+      return null;
+    }
+  }
+
+  Future<Set<InternetAddress>> resolve() async {
+    final literal = InternetAddress.tryParse(host);
+    if (literal != null) return {literal};
+    final records = await InternetAddress.lookup(
+      host,
+      type: InternetAddressType.IPv4,
+    ).timeout(const Duration(seconds: 3), onTimeout: () => <InternetAddress>[]);
+    return records.where(_unicast).toSet();
   }
 
   @override
-  String toString() => '${address.address}:$port';
+  String toString() => '$host:$port';
 }
 
 /// IPv4 discovery on the local network. Never trusts an advertised IP address.
@@ -151,6 +212,7 @@ class LanDiscovery {
     merged.meta.remove('persisted_id');
     merged.meta['lan_only'] = local.isLanOnly ? '1' : '0';
     merged.meta['lan_server_id'] = online.id;
+    merged.meta['lan_endpoint'] = local.directAddress;
     if (local.discoveryPing != null) {
       merged.meta['discovery_ping_ms'] = local.discoveryPing.toString();
     }
@@ -204,7 +266,7 @@ class LanDiscovery {
     Duration timeout = const Duration(milliseconds: 1200),
   }) async {
     final servers = <String, Server>{};
-    final sockets = <RawDatagramSocket>[];
+    final sockets = <RawDatagramSocket, (List<InternetAddress>, Set<int>)>{};
     final random = Random.secure();
     final clock = Stopwatch()..start();
     final probes = <(List<int>, int)>[];
@@ -216,6 +278,8 @@ class LanDiscovery {
       if (endpoint == null && hostPort != null) hostPort,
     };
     try {
+      final targets = await endpoint?.resolve();
+      if (targets != null && targets.isEmpty) return [];
       final addresses = <InternetAddress>[InternetAddress.loopbackIPv4];
       if (endpoint == null) {
         final interfaces = await NetworkInterface.list(
@@ -224,11 +288,20 @@ class LanDiscovery {
         final adapters = interfaces.expand((i) => i.addresses).toList();
         addresses.addAll(adapters.where((a) => isDiscoveryPeer(a, adapters)));
       }
-      for (final address
-          in endpoint == null ? addresses : [InternetAddress.anyIPv4]) {
+      // Windows can close a UDP socket after an ICMP port-unreachable.
+      // Isolate each direct destination so another A record or the legacy
+      // discovery port can still answer.
+      final routes = [
+        if (targets == null)
+          for (final local in addresses) (local, probeTargets(local), ports)
+        else
+          for (final peer in targets)
+            for (final port in ports) (InternetAddress.anyIPv4, [peer], {port}),
+      ];
+      for (final (local, peers, routePorts) in routes) {
         try {
-          final socket = await RawDatagramSocket.bind(address, 0);
-          sockets.add(socket);
+          final socket = await RawDatagramSocket.bind(local, 0);
+          sockets[socket] = (peers, routePorts);
           socket.broadcastEnabled = endpoint == null;
           final challengeSentAt = <int, int>{};
           socket.listen((event) {
@@ -236,10 +309,10 @@ class LanDiscovery {
             Datagram? packet;
             while ((packet = socket.receive()) != null) {
               final p = packet!;
-              if (!ports.contains(p.port) ||
+              if (!routePorts.contains(p.port) ||
                   p.data.length > 60000 ||
                   (endpoint != null
-                      ? p.address != endpoint.address
+                      ? !peers.contains(p.address)
                       : !isDiscoveryPeer(p.address, addresses)))
                 continue;
               for (final (query, sentAt) in probes) {
@@ -270,6 +343,9 @@ class LanDiscovery {
                             : sentAt),
                   );
                   if (server == null) break;
+                  if (endpoint != null) {
+                    server.meta['lan_endpoint'] = endpoint.toString();
+                  }
                   servers[server.id] = server;
                   if (endpoint != null && !found.isCompleted) found.complete();
                 } on Object {
@@ -290,16 +366,14 @@ class LanDiscovery {
           ...List.generate(16, (_) => random.nextInt(256)),
         ];
         probes.add((nonce, clock.elapsedMilliseconds));
-        for (final socket in sockets) {
-          for (final target
-              in endpoint == null
-                  ? probeTargets(socket.address)
-                  : [endpoint.address]) {
-            for (final port in ports) {
+        for (final entry in sockets.entries) {
+          final (peers, routePorts) = entry.value;
+          for (final target in peers) {
+            for (final port in routePorts) {
               if (endpoint != null && attempt == 0 && port != targetPort)
                 continue;
               try {
-                socket.send(nonce, target, port);
+                entry.key.send(nonce, target, port);
               } on SocketException {
                 // Adapter disappeared during scan.
               }
@@ -311,7 +385,7 @@ class LanDiscovery {
     } on SocketException {
       // Return any servers already received.
     } finally {
-      for (final socket in sockets) {
+      for (final socket in sockets.keys) {
         socket.close();
       }
     }

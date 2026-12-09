@@ -12,7 +12,7 @@ import 'package:kyber_cli/models/maxima_instance.dart';
 import 'package:kyber_cli/utils/collection_helper.dart';
 import 'package:kyber_cli/utils/env_helper.dart';
 import 'package:kyber_cli/utils/extensions/server_mod_extension.dart';
-import 'package:kyber_cli/utils/kyber_grpc_server.dart';
+import 'package:kyber_cli/utils/game_session.dart';
 import 'package:kyber_cli/utils/mod_helper.dart';
 import 'package:kyber_cli/utils/services/level_declaration_service.dart';
 import 'package:kyber_cli/utils/types/raw_mods.dart';
@@ -25,17 +25,41 @@ class StartGameCommand extends Command<int> {
   StartGameCommand({required Logger logger}) : _logger = logger {
     argParser
       ..addFlag('spectate', help: 'Starts the game in spectate mode')
-      ..addOption('credentials', abbr: 'c', help: 'Specify the credentials to use for EA login', valueHelp: 'persona:password')
-      ..addOption('raw-mods', help: 'Specify a list of mods to use', valueHelp: 'path/to/mod_file.json')
-      ..addOption('collection-file', help: 'Specify the Mod Collection file to use', valueHelp: 'path/to/collection.kmodcollection')
+      ..addOption(
+        'credentials',
+        abbr: 'c',
+        help: 'EA access token. Omit this option to sign in interactively.',
+        valueHelp: 'ea-access-token',
+      )
+      ..addOption(
+        'raw-mods',
+        help: 'Specify a list of mods to use',
+        valueHelp: 'path/to/mod_file.json',
+      )
+      ..addOption(
+        'collection-file',
+        help: 'Specify the Mod Collection file to use',
+        valueHelp: 'path/to/collection.kmodcollection',
+      )
       ..addOption('server-id', help: 'Specify the server id to connect to')
       ..addOption('proxy-id', help: 'Specify the proxy id to use')
-      ..addOption('token', abbr: 't')
+      ..addOption('token', abbr: 't', help: 'Use an existing Kyber auth token')
       ..addOption('game-path', help: 'Specify the game path')
-      ..addMultiOption('game-args', help: 'Specify the game arguments', valueHelp: '[arg1, arg2, ...]')
-      ..addOption('game-data-path', help: 'Specify the game data path', valueHelp: 'path', callback: (p0) => p0 is String ? Directory(p0) : null)
-      ..addOption('module-branch', help: 'Specify the branch to use for the Kyber module', valueHelp: 'branch')
-      ..addOption('module-path', help: 'Specify a custom directory to use for the Kyber module', valueHelp: 'path/to/module')
+      ..addMultiOption(
+        'game-args',
+        help: 'Specify the game arguments',
+        valueHelp: '[arg1, arg2, ...]',
+      )
+      ..addOption(
+        'module-branch',
+        help: 'Specify the branch to use for the Kyber module',
+        valueHelp: 'branch',
+      )
+      ..addOption(
+        'module-path',
+        help: 'Specify a custom directory to use for the Kyber module',
+        valueHelp: 'path/to/module',
+      )
       ..addOption('interface-port', valueHelp: '9000');
   }
 
@@ -53,6 +77,19 @@ class StartGameCommand extends Command<int> {
     final modulePath = argResults?['module-path'] as String?;
     EnvHelper.setPath(modulePath);
 
+    if (argResults?['collection-file'] != null &&
+        argResults?['raw-mods'] != null) {
+      _logger.err('Use either --collection-file or --raw-mods.');
+      return ExitCode.usage.code;
+    }
+    final moduleFile = absolute(
+      modulePath ?? FileHelper.getModuleDirectory().path,
+      'Kyber.dll',
+    );
+    if (!File(moduleFile).existsSync()) {
+      _logger.err('Kyber module does not exist: $moduleFile');
+      return ExitCode.noInput.code;
+    }
     _logger.info('Starting login flow...');
     late ServicePlayer player;
     try {
@@ -61,10 +98,18 @@ class StartGameCommand extends Command<int> {
         loginCredentials = loginCredentials.substring(1);
       }
 
+      if (loginCredentials?.contains(':') ?? false) {
+        _logger.err(
+          'For start_game, sign in interactively or provide an EA access token.',
+        );
+        return ExitCode.usage.code;
+      }
       player = await loginFlow(loginOverride: loginCredentials);
     } catch (e) {
       if (e is PanicException || e is AnyhowException) {
-        final err = e is PanicException ? e.message : (e as AnyhowException).message;
+        final err = e is PanicException
+            ? e.message
+            : (e as AnyhowException).message;
         if (err.contains('unknown variant `NO_SUCH_USER`')) {
           _logger.err('Login failed: The specified user does not exist');
         } else {
@@ -77,29 +122,21 @@ class StartGameCommand extends Command<int> {
       return ExitCode.usage.code;
     }
 
-    _logger
-      ..success('Logged in as ${player.displayName}.')
-      ..info('Fetching Maxima auth token...');
-
-    final authToken = await getAuthToken();
-
-    _logger.info('Fetching Kyber auth token...');
+    _logger.success('Logged in as ${player.displayName}.');
     try {
-      final kToken = await service.getAuthToken(authToken);
-      Env.set('KYBER_API_TOKEN', kToken);
-    } catch (e) {
-      if (e is GrpcError) {
-        if (e.code == StatusCode.unauthenticated || e.code == StatusCode.permissionDenied) {
-          _logger.err('Kyber Login Error: ${e.message}');
-        } else {
-          _logger.err('Failed to fetch Kyber auth token: ${e.message}');
-        }
-
-        return ExitCode.usage.code;
-      }
+      final token =
+          (argResults?['token'] as String? ??
+                  await service
+                      .getAuthToken(await getAuthToken())
+                      .timeout(_rpcTimeout))
+              .trim();
+      if (token.isEmpty) throw StateError('Empty Kyber auth token');
+      service.token = token;
+      Env.set('KYBER_API_TOKEN', token);
+    } on Object catch (error) {
+      _logger.err('Kyber authentication failed: ${_rpcError(error)}');
+      return ExitCode.unavailable.code;
     }
-
-    _logger.success('Kyber auth token fetched');
 
     final rawModsPath = argResults?['raw-mods'] as String?;
     File? collectionFile;
@@ -114,23 +151,19 @@ class StartGameCommand extends Command<int> {
     }
 
     Server? server;
-    if (argResults?['server-id'] != null) {
+    final serverId = argResults?['server-id'] as String?;
+    if (serverId != null) {
       try {
-        _logger.info("Joining server with id: ${argResults!['server-id']}");
-        server = await service.serverBrowserClient.getServer(ServerRequest(id: argResults!['server-id']! as String));
-
-        final currentIp = await KyberNetworkHelper.getCurrentIpAddress();
-        if (server.ip == currentIp) {
-          server.ip = '127.0.0.1';
-        }
-      } catch (e) {
-        if (e is GrpcError) {
-          if (e.code == StatusCode.notFound) {
-            _logger.err('Server with id "${argResults!['server-id']}" not found');
-          } else {
-            _logger.err('Failed to fetch server: ${e.message}');
-          }
-        }
+        server = await service.serverBrowserClient.getServer(
+          ServerRequest(id: serverId),
+          options: CallOptions(timeout: _rpcTimeout),
+        );
+        if (server.id.isEmpty) throw const GrpcError.notFound();
+      } on Object catch (error) {
+        _logger.err(
+          'Could not find Kyber server $serverId: ${_rpcError(error)}',
+        );
+        return ExitCode.unavailable.code;
       }
     }
 
@@ -138,13 +171,27 @@ class StartGameCommand extends Command<int> {
     if (server != null) {
       ProxyInfo? proxy;
       if (server.requiresProxy) {
-        final proxies = (await service.proxyClient.getList(Empty())).proxies;
-        final proxyId = server.meta['pinned_proxy_id'] ?? argResults?['proxy-id'] as String?;
-        if (proxyId != null && proxyId.isNotEmpty && proxyId != 'auto') {
-          proxy = proxies.where((p) => p.id == proxyId).firstOrNull;
-        } else {
-          final measured = await KyberProxy.measure(proxies);
-          proxy = KyberProxy.forServer(measured, server, 'auto')?.proxy ?? proxies.firstOrNull;
+        try {
+          final proxies = (await service.proxyClient.getList(
+            Empty(),
+            options: CallOptions(timeout: _rpcTimeout),
+          )).proxies;
+          final proxyId =
+              server.meta['pinned_proxy_id'] ??
+              argResults?['proxy-id'] as String?;
+          if (proxyId != null && proxyId.isNotEmpty && proxyId != 'auto') {
+            proxy = proxies.where((p) => p.id == proxyId).firstOrNull;
+          } else {
+            final measured = await KyberProxy.measure(
+              proxies,
+            ).timeout(_rpcTimeout);
+            proxy =
+                KyberProxy.forServer(measured, server, 'auto')?.proxy ??
+                proxies.firstOrNull;
+          }
+        } on Object catch (error) {
+          _logger.err('Could not select a Kyber proxy: ${_rpcError(error)}');
+          return ExitCode.unavailable.code;
         }
         if (proxy == null) {
           _logger.err('No matching Kyber proxy available');
@@ -152,23 +199,57 @@ class StartGameCommand extends Command<int> {
         }
       }
 
-      final tokenResp = await service.clientServerClient.createJoinToken(.new(
-        server: server.id,
-        password: Platform.environment['KYBER_SERVER_PASSWORD'],
-      ));
+      final String joinToken;
+      try {
+        final response = await service.clientServerClient.createJoinToken(
+          .new(
+            server: server.id,
+            password: Platform.environment['KYBER_SERVER_PASSWORD'],
+          ),
+          options: CallOptions(timeout: _rpcTimeout),
+        );
+        joinToken = response.token;
+        if (joinToken.isEmpty) throw StateError('Empty join token');
+      } on Object catch (error) {
+        _logger.err(
+          'Could not obtain a token to join $serverId: ${_rpcError(error)}',
+        );
+        return ExitCode.unavailable.code;
+      }
+
+      if (!server.requiresProxy) {
+        // This is an optimization for a host joining its own public server.
+        try {
+          final currentIp = await KyberNetworkHelper.getCurrentIpAddress()
+              .timeout(const Duration(seconds: 2));
+          if (server.ip == currentIp) server.ip = '127.0.0.1';
+        } on Exception {
+          // The address returned by the browser remains usable.
+        }
+      }
 
       joinServerByIP = JoinServerRequest(
         id: server.id,
         ip: server.requiresProxy ? proxy!.ip : server.ip,
         port: server.requiresProxy ? null : server.port,
         spectate: argResults?['spectate'] as bool? ?? false,
-        type: server.requiresProxy ? JoinServerType.PROXIED : JoinServerType.DIRECT,
-        joinToken: tokenResp.token,
+        type: server.requiresProxy
+            ? JoinServerType.PROXIED
+            : JoinServerType.DIRECT,
+        joinToken: joinToken,
       );
     }
 
-    final kyberPort = argResults?['interface-port'] as String? ?? (await KyberNetworkHelper.findAvailablePort()).toString();
-    Env.set('KYBER_INTERFACE_PORT', kyberPort);
+    final selectedPort = argResults?['interface-port'] as String?;
+    final resolvedPort = selectedPort == null
+        ? await KyberNetworkHelper.findAvailablePort()
+        : int.tryParse(selectedPort);
+    if (resolvedPort == null || resolvedPort < 1 || resolvedPort > 65535) {
+      _logger.err('Interface port must be between 1 and 65535.');
+      return ExitCode.usage.code;
+    }
+    Env.set('KYBER_INTERFACE_PORT', resolvedPort.toString());
+    Env.delete('KYBER_DEDICATED_SERVER');
     Env.set('KYBER_API_HOSTNAME', sl.get<KyberGRPCService>().host);
     Env.set('KYBER_HTTP_HOSTNAME', sl.get<KyberGRPCService>().httpHostname);
 
@@ -178,7 +259,9 @@ class StartGameCommand extends Command<int> {
       final metaData = await ModCollection.readCollection(collectionFile);
       final dir = CollectionHelper().getModsDirectory();
       final mods = CollectionHelper().getModsList(metaData);
-      final fbMods = ModHelper.readFrostyMods(mods.map((e) => join(dir, e)).toList());
+      final fbMods = ModHelper.readFrostyMods(
+        mods.map((e) => join(dir, e)).toList(),
+      );
 
       gameplayMods = ModHelper.filterGameplayMods(fbMods);
 
@@ -186,7 +269,9 @@ class StartGameCommand extends Command<int> {
         basePath: normalize(dir),
         modPaths: mods,
         mods: gameplayMods.map((e) => e.toServerMod()),
-        explodedMods: ModHelper.expandMods(gameplayMods).map((e) => e.toServerMod()),
+        explodedMods: ModHelper.expandMods(
+          gameplayMods,
+        ).map((e) => e.toServerMod()),
       );
     } else if (rawModsPath != null) {
       final rawModsFile = File(rawModsPath);
@@ -196,8 +281,12 @@ class StartGameCommand extends Command<int> {
       }
 
       final data = rawModsFile.readAsStringSync();
-      final rawMods = RawMods.fromJson(jsonDecode(data) as Map<String, dynamic>);
-      final fbMods = ModHelper.readFrostyMods(rawMods.modPaths.map((e) => join(rawMods.basePath, e)).toList());
+      final rawMods = RawMods.fromJson(
+        jsonDecode(data) as Map<String, dynamic>,
+      );
+      final fbMods = ModHelper.readFrostyMods(
+        rawMods.modPaths.map((e) => join(rawMods.basePath, e)).toList(),
+      );
 
       gameplayMods = ModHelper.filterGameplayMods(fbMods);
 
@@ -205,61 +294,82 @@ class StartGameCommand extends Command<int> {
         basePath: rawMods.basePath,
         modPaths: rawMods.modPaths,
         mods: gameplayMods.map((e) => e.toServerMod()),
-        explodedMods: ModHelper.expandMods(gameplayMods).map((e) => e.toServerMod()),
+        explodedMods: ModHelper.expandMods(
+          gameplayMods,
+        ).map((e) => e.toServerMod()),
       );
     }
 
     final modEntries = <String, ModEntry>{};
-    for (final mod in gameplayMods.where((element) => kRequiredCategories.contains(element.details.category.toLowerCase()) && element.customFrostyData != null)) {
-      final modes = mod.customFrostyData!.modes.map((e) => CustomMode(e.name, e.id, e.maxPlayers ?? -1, base64.decode(e.image))).toList();
-      final maps = mod.customFrostyData!.maps.map((e) => CustomMap(e.name, e.id, e.supportedModes ?? [], base64.decode(e.image))).toList();
+    for (final mod in gameplayMods.where(
+      (element) =>
+          kRequiredCategories.contains(
+            element.details.category.toLowerCase(),
+          ) &&
+          element.customFrostyData != null,
+    )) {
+      final modes = mod.customFrostyData!.modes
+          .map(
+            (e) => CustomMode(
+              e.name,
+              e.id,
+              e.maxPlayers ?? -1,
+              base64.decode(e.image),
+            ),
+          )
+          .toList();
+      final maps = mod.customFrostyData!.maps
+          .map(
+            (e) => CustomMap(
+              e.name,
+              e.id,
+              e.supportedModes ?? [],
+              base64.decode(e.image),
+            ),
+          )
+          .toList();
 
-      modEntries[mod.filename] = ModEntry(maps, modes, mod.customFrostyData!.modeMappings ?? {}, mod.customFrostyData!.modeNameOverrides ?? {});
+      modEntries[mod.filename] = ModEntry(
+        maps,
+        modes,
+        mod.customFrostyData!.modeMappings ?? {},
+        mod.customFrostyData!.modeNameOverrides ?? {},
+      );
     }
 
     sl
       ..registerSingleton<LevelDeclarationService>(LevelDeclarationService())
       ..get<LevelDeclarationService>().set(modEntries);
 
-    final grpcServer = KyberGRPCServer();
-    await grpcServer.start();
-    grpcServer.setInitializeRequest(InitializeRequest(joinServer: joinServerByIP, modData: modData));
-
-    _logger.info('Kyber will listen on port $kyberPort');
-    final pid = await startGame(gameSlug: 'star-wars-battlefront-2', gamePathOverride: argResults?['game-path'] as String?, gameArgs: []);
-
-    _logger.info('Injecting Kyber from ${FileHelper.getModuleDirectory().path}/Kyber.dll...');
-    injectKyber(pid: pid, path: FileHelper.getModuleDirectory().path + "\\Kyber.dll");
-
-    sl.registerSingleton<MaximaGameInstance>(
-      MaximaGameInstance(
-        pid: pid,
-        isDedicated: true,
-        clientService: ClientGRPCService('', 0),
-        mods: gameplayMods,
-      ),
-    );
-
-    _logger.info('Waiting for Kyber (PID: $pid)');
-    final completion = Completer<void>();
-    lsxGetEventStream(pid: pid).listen(
-      (event) async {
-        if (event != 'RequestLicense') {
-          return;
-        }
-
-        _logger.success('Kyber started');
-      },
-      onDone: completion.complete,
-      onError: completion.complete,
-    );
-
     try {
-      await completion.future;
-    } catch (e) {
-      _logger.err('Error: $e');
+      await runGameSession(
+        request: InitializeRequest(
+          joinServer: joinServerByIP,
+          modData: modData,
+        ),
+        launch: () => startGame(
+          gameSlug: 'star-wars-battlefront-2',
+          gamePathOverride: argResults?['game-path'] as String?,
+          gameArgs: argResults!['game-args'] as List<String>,
+        ),
+        moduleFile: moduleFile,
+        interfacePort: resolvedPort,
+        dedicated: false,
+        mods: gameplayMods,
+        logger: _logger,
+      );
+      return ExitCode.success.code;
+    } on Object catch (error) {
+      _logger.err('Game session failed: $error');
+      return ExitCode.software.code;
     }
-
-    return ExitCode.success.code;
   }
+
+  static const _rpcTimeout = Duration(seconds: 10);
+
+  String _rpcError(Object error) => switch (error) {
+    GrpcError() => error.message ?? error.codeName,
+    TimeoutException() => 'Request timed out',
+    _ => error.runtimeType.toString(),
+  };
 }

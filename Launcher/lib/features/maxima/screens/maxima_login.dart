@@ -5,9 +5,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge.dart';
 import 'package:grpc/grpc.dart';
-import 'package:kyber/kyber.dart' show LanMode;
+import 'package:kyber/kyber.dart' show LanMode, LanServer;
 import 'package:kyber_launcher/features/kyber/providers/kyber_api_status_cubit.dart';
 import 'package:kyber_launcher/features/server_browser/providers/server_list_cubit.dart';
+import 'package:kyber_launcher/features/server_browser/providers/server_browser_cubit.dart';
 import 'package:kyber_launcher/features/server_browser/screens/server_browser.dart';
 import 'package:kyber_launcher/core/config/colors.dart';
 import 'package:kyber_launcher/core/services/app_settings.dart';
@@ -41,7 +42,11 @@ class _MaximaLoginState extends State<MaximaLogin> {
 
   @override
   Widget build(BuildContext context) {
-    if (_browsingLan) {
+    final hasLanInvite = context.select(
+      (ServerBrowserCubit cubit) =>
+          cubit.state.selectedServer?.serverInfo.isLanOnly == true,
+    );
+    if (_browsingLan || hasLanInvite) {
       final status = context.select((MaximaCubit cubit) => cubit.state.status);
       return Padding(
         padding: kDefaultPadding,
@@ -53,7 +58,10 @@ class _MaximaLoginState extends State<MaximaLogin> {
               children: [
                 KyberButton(
                   text: 'BACK',
-                  onPressed: () => setState(() => _browsingLan = false),
+                  onPressed: () {
+                    context.read<ServerBrowserCubit>().clearServer();
+                    setState(() => _browsingLan = false);
+                  },
                 ),
                 const Text('LAN SERVERS'),
                 const Spacer(),
@@ -67,12 +75,7 @@ class _MaximaLoginState extends State<MaximaLogin> {
                 ),
               ],
             ),
-            Expanded(
-              child: BlocProvider(
-                create: (_) => ServerListCubit(browseLan: true),
-                child: const ServerBrowser(),
-              ),
-            ),
+            const Expanded(child: ServerBrowser()),
           ],
         ),
       );
@@ -108,6 +111,7 @@ class _MaximaLoginState extends State<MaximaLogin> {
                         text: 'BROWSE LAN SERVERS',
                         onPressed: () {
                           context.read<LightswitchCubit>().enableLanMode();
+                          context.read<ServerListCubit>().loadServers();
                           setState(() => _browsingLan = true);
                         },
                       ),

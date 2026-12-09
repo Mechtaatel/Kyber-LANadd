@@ -52,7 +52,7 @@ public:
 
     LayoutManifest() = default;
 
-    void Load(uint8_t* data, uint32_t size);
+    bool Load(const uint8_t* data, uint32_t size);
     std::vector<uint8_t> Save();
 
     void AddFileToBundle(uint32_t bundleHash, FileInfo fileInfo, AssetType assetType);

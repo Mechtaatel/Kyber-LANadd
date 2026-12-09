@@ -5,6 +5,9 @@ set -euo pipefail
 
 bundle_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 game_path=/mnt/battlefront/starwarsbattlefrontii.exe
+if [[ -f /mnt/battlefront/kyber_starwarsbattlefrontii.exe ]]; then
+  game_path=/mnt/battlefront/kyber_starwarsbattlefrontii.exe
+fi
 
 if [[ -z "${MAXIMA_CREDENTIALS:-}" ]]; then
   echo 'MAXIMA_CREDENTIALS is required for EA login.' >&2

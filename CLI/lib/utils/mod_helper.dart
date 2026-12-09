@@ -24,19 +24,7 @@ class ModHelper {
       if (!mod.isCollection) {
         expanded.add(mod);
       } else {
-        for (final modPath in getCollectionMods(mod)) {
-          final mod = File(modPath);
-          if (!mod.existsSync()) {
-            continue;
-          }
-
-          final frostyMod = ModReader(mod.openSync(), modPath).readMod();
-          if (frostyMod == null) {
-            continue;
-          }
-
-          expanded.add(frostyMod);
-        }
+        expanded.addAll(readFrostyMods(getCollectionMods(mod)));
       }
     }
 
@@ -60,30 +48,24 @@ class ModHelper {
   }
 
   static List<FrostyMod> readFrostyMods(List<String> modPaths) {
-    final fbMods = <FrostyMod>[];
-    for (final mod in modPaths) {
-      final modFile = File(mod);
-      if (!modFile.existsSync()) {
-        continue;
+    return modPaths.map((path) {
+      final file = File(path);
+      try {
+        final mod = switch (extension(path).toLowerCase()) {
+          '.fbmod' => ModReader(file.openSync(), path).readMod(),
+          '.fbcollection' => FrostyCollectionReader(
+            file.openSync(),
+            path,
+          ).readMod(),
+          _ => throw const FormatException('Unsupported Frosty file extension'),
+        };
+        if (mod == null) {
+          throw const FormatException('Invalid Frosty file header');
+        }
+        return mod;
+      } on Object catch (error) {
+        throw FormatException('Could not read mod "$path": $error');
       }
-
-      final modExtension = extension(mod);
-      late FrostyMod? frostyMod;
-      if (modExtension == '.fbmod') {
-        frostyMod = ModReader(modFile.openSync(), mod).readMod();
-      } else if (modExtension == '.fbcollection') {
-        frostyMod = FrostyCollectionReader(modFile.openSync(), mod).readMod();
-      } else {
-        continue;
-      }
-
-      if (frostyMod == null) {
-        continue;
-      }
-
-      fbMods.add(frostyMod);
-    }
-
-    return fbMods;
+    }).toList();
   }
 }

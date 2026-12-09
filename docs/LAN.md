@@ -123,6 +123,18 @@ Do not set DISPLAY just to suppress Wine diagnostics on a headless server.
 If MAXIMA_DISABLE_WINE_VERIFICATION is present (even set to 0), Maxima skips
 automatic runtime verification and installation.
 
+After updating Battlefront II on the server, download its Kyber compatibility
+executable with the release CLI. Use an existing Maxima login or pass an EA
+token from `get_ea_token` with `--token`.
+
+```sh
+./kyber_cli patch_game --game-path /mnt/battlefront
+```
+
+The command saves `kyber_starwarsbattlefrontii.exe` beside the game. With
+`--game-path` pointing to the standard executable, the CLI selects the
+verified compatibility copy when it is present.
+
 For an extracted release bundle:
 
 ```sh
@@ -244,8 +256,11 @@ its own available port. Allow that UDP port on the interface used by players.
 
 The browser broadcasts on the default port and checks 25202 for older hosts.
 For a custom port or a network that does not carry broadcasts, use **+** beside
-Refresh and enter the reachable IPv4 address and game port, e.g.
-`192.168.0.155:30000`. Confirmed addresses are saved and checked on refresh.
+Refresh and enter an IPv4 address, a DNS hostname, or a copied LAN invite.
+For example, `games.example.net` uses UDP 25200 and `games.example.net:30000`
+uses UDP 30000. The launcher saves responding servers and resolves saved names
+again on refresh. Opening a LAN invite also saves the responding server.
+If the Kyber redirect website is unavailable, paste the entire link into **+**.
 With UDP port forwarding, enter the external port. Local-only hosts accept
 private LAN and supported VPN peers. For an independently accessible public
 host, enable `KYBER_LAN_INDEPENDENT=1` and forward its UDP port if needed.

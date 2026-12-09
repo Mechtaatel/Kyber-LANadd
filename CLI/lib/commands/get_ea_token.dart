@@ -1,14 +1,10 @@
-import 'dart:async';
-
 import 'package:args/command_runner.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge.dart';
 import 'package:kyber_cli/gen/api/maxima.dart';
 import 'package:mason_logger/mason_logger.dart';
 
 class GetEATokenCommand extends Command<int> {
-  GetEATokenCommand({
-    required Logger logger,
-  }) : _logger = logger;
+  GetEATokenCommand({required Logger logger}) : _logger = logger;
 
   @override
   String get description => '''
@@ -28,7 +24,9 @@ class GetEATokenCommand extends Command<int> {
       player = await loginFlow();
     } catch (e) {
       if (e is PanicException || e is AnyhowException) {
-        final err = e is PanicException ? e.message : (e as AnyhowException).message;
+        final err = e is PanicException
+            ? e.message
+            : (e as AnyhowException).message;
         if (err.contains('unknown variant `NO_SUCH_USER`')) {
           _logger.err('Login failed: The specified user does not exist');
         } else {
@@ -43,9 +41,17 @@ class GetEATokenCommand extends Command<int> {
 
     _logger.success('Logged in as ${player.displayName}.');
 
-    final authToken = await getShortToken();
-    _logger.info('EA auth token: $authToken');
-
+    try {
+      final authToken = await getShortToken();
+      if (authToken.trim().isEmpty)
+        throw StateError('Empty authentication token');
+      _logger.info('EA auth token: $authToken');
+    } on Object catch (error) {
+      _logger.err(
+        'Could not obtain an authentication token (${error.runtimeType}).',
+      );
+      return ExitCode.unavailable.code;
+    }
     return ExitCode.success.code;
   }
 }

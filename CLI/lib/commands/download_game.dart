@@ -1,13 +1,10 @@
-import 'dart:async';
-
 import 'package:args/command_runner.dart';
 import 'package:kyber_cli/gen/api/maxima.dart';
 import 'package:mason_logger/mason_logger.dart';
+import 'package:path/path.dart' as p;
 
 class SetupServerCommand extends Command<int> {
-  SetupServerCommand({
-    required Logger logger,
-  }) : _logger = logger {
+  SetupServerCommand({required Logger logger}) : _logger = logger {
     argParser
       ..addOption(
         'download-path',
@@ -31,39 +28,38 @@ class SetupServerCommand extends Command<int> {
 
   @override
   Future<int> run() async {
-    if (argResults?['token'] == null) {
-      _logger.err('Token is required');
+    final token = argResults?['token'] as String?;
+    final path = argResults?['download-path'] as String?;
+    if (token == null || token.trim().isEmpty || path == null || path.isEmpty) {
+      _logger.err('--token and --download-path are required.');
       return ExitCode.usage.code;
     }
-
-    if (argResults?['download-path'] == null) {
-      _logger.err('Download path is required');
-      return ExitCode.usage.code;
-    }
-
-    _logger.info('Using token...');
-    await loginWithToken(token: argResults?['token'] as String);
-
-    _logger.info('Starting game download...');
-    final isDownloaded = Completer<void>();
-    final message = _logger.progress('Downloading game... (0%)');
     try {
-      downloadGame(downloadPath: argResults?['download-path'] as String).listen(
-        (event) {
-          final progress = (event.$1 / event.$2) * 100;
-          message.update('Downloading game... (${progress.toStringAsFixed(2)}%)');
-        },
-        onDone: () {
-          isDownloaded.complete();
-          _logger.info('Download complete');
-        },
+      await loginWithToken(token: token);
+    } on Object {
+      _logger.err('EA authentication failed before download.');
+      return ExitCode.unavailable.code;
+    }
+
+    final message = _logger.progress('Downloading game...');
+    try {
+      await for (final (received, total) in downloadGame(
+        downloadPath: p.absolute(path),
+      )) {
+        if (total > BigInt.zero) {
+          final progress = (received / total * 100).clamp(0, 100);
+          message.update(
+            'Downloading game... (${progress.toStringAsFixed(2)}%)',
+          );
+        }
+      }
+      message.complete('Download complete.');
+      _logger.info(
+        'Run kyber_cli patch_game --game-path to prepare the installation for Kyber.',
       );
-
-      await isDownloaded.future;
-
       return ExitCode.success.code;
-    } catch (e, s) {
-      _logger.err('Download failed: $e');
+    } on Object catch (error) {
+      message.fail('Download failed: $error');
       return ExitCode.software.code;
     }
   }

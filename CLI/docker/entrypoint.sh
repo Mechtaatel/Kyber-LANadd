@@ -21,6 +21,11 @@ if [[ "${KYBER_LAN_ONLY:-0}" != "1" && -z "${KYBER_TOKEN:-}" ]]; then
   exit 2
 fi
 
+game_path=/mnt/battlefront/starwarsbattlefrontii.exe
+if [[ -f /mnt/battlefront/kyber_starwarsbattlefrontii.exe ]]; then
+  game_path=/mnt/battlefront/kyber_starwarsbattlefrontii.exe
+fi
+
 cp /root/.local/share/kyber/module/vivoxsdk.dll /mnt/battlefront
 WINEPREFIX=/root/.local/share/maxima/wine/prefix \
   WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}mscoree,mshtml,winemenubuilder.exe=" \
@@ -38,7 +43,7 @@ args+=(
   start_server
   --show-console
   --credentials="${MAXIMA_CREDENTIALS}"
-  --game-path /mnt/battlefront/starwarsbattlefrontii.exe
+  --game-path "$game_path"
   --module-path /root/.local/share/kyber/module
 )
 

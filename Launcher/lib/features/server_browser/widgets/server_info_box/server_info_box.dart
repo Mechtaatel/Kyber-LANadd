@@ -3,14 +3,12 @@ import 'package:collection/collection.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart' as mt;
-import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:kyber/kyber.dart';
 import 'package:kyber_collection/kyber_collection.dart';
 import 'package:kyber_launcher/core/config/colors.dart';
 import 'package:kyber_launcher/core/services/app_settings.dart';
-import 'package:kyber_launcher/core/services/notification_service.dart';
 import 'package:kyber_launcher/features/download_manager/models/download_state.dart';
 import 'package:kyber_launcher/features/download_manager/providers/download_manager_cubit.dart';
 import 'package:kyber_launcher/features/kyber/providers/kyber_proxy_cubit.dart';
@@ -20,6 +18,7 @@ import 'package:kyber_launcher/features/mods/helper/mod_helper.dart';
 import 'package:kyber_launcher/features/mods/services/mod_service.dart';
 import 'package:kyber_launcher/features/mods/widgets/collection_list/collection_icon.dart';
 import 'package:kyber_launcher/features/server_browser/dialogs/server_password_dialog.dart';
+import 'package:kyber_launcher/features/server_browser/helpers/server_browser_helper.dart';
 import 'package:kyber_launcher/features/server_browser/models/server_entry.dart';
 import 'package:kyber_launcher/features/server_browser/models/server_filter.dart';
 import 'package:kyber_launcher/features/server_browser/providers/server_browser_cubit.dart';
@@ -495,19 +494,6 @@ class _ServerInfoBoxState extends State<ServerInfoBox> {
     );
   }
 
-  void _shareServer() {
-    final uri = Uri(
-      scheme: 'https',
-      host: 'api.prod.kyber.gg',
-      path: 'redirect',
-      queryParameters: {
-        'target': 'join_server?server_id=${serverInfo.id}',
-      },
-    );
-    Clipboard.setData(.new(text: uri.toString()));
-    NotificationService.info(message: 'Copied to clipboard!');
-  }
-
   Widget _buildActionRow() => _ActionDropdown<ModCollectionMetaData?>(
     items: [
       DropdownItem(value: null, label: 'No Cosmetics'),
@@ -557,7 +543,7 @@ class _ServerInfoBoxState extends State<ServerInfoBox> {
         child: CustomIconButton(
           size: 21,
           iconData: mt.Icons.share,
-          onPressed: _shareServer,
+          onPressed: () => ServerBrowserHelper.copyInvite(context, serverInfo),
         ),
       ),
       if (widget.onServerSelected == null)

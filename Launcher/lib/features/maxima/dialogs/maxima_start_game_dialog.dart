@@ -14,7 +14,10 @@ import 'package:kyber_launcher/features/maxima/dialogs/maxima_expired_session_di
 import 'package:kyber_launcher/features/maxima/dialogs/maxima_game_locator_dialog.dart';
 import 'package:kyber_launcher/features/maxima/dialogs/maxima_game_not_found_dialog.dart';
 import 'package:kyber_launcher/features/maxima/helper/maxima_helper.dart';
+import 'package:kyber_launcher/features/maxima/models/maxima_game_instance.dart';
 import 'package:kyber_launcher/features/mods/helper/preloaded_mods_helper.dart';
+import 'package:kyber_launcher/gen/rust/api/maxima.dart'
+    show installGameCompatibility;
 import 'package:kyber_launcher/shared/ui/buttons/button.dart';
 import 'package:kyber_launcher/shared/ui/buttons/export_logs_button.dart';
 import 'package:kyber_launcher/shared/ui/dialog/kyber_dialog.dart';
@@ -53,6 +56,7 @@ class _MaximaStartGameDialogState extends State<MaximaStartGameDialog> {
 
   bool updating = false;
   bool preloadingMods = false;
+  bool installingGameCompatibility = false;
   String? lastEvent;
 
   @override
@@ -100,11 +104,31 @@ class _MaximaStartGameDialogState extends State<MaximaStartGameDialog> {
         setState(() => preloadingMods = false);
       }
 
-      final instance = await MaximaHelper.startGame(
+      Future<MaximaGameInstance> launch() => MaximaHelper.startGame(
         gameDataPath: widget.gameDataDir,
         initializeRequest: req,
         mods: selectedMods,
       );
+
+      MaximaGameInstance instance;
+      try {
+        instance = await launch();
+      } on AnyhowException catch (error) {
+        if (error.message.split('\n').first.trim() !=
+            'KYBER_GAME_COMPATIBILITY_REQUIRED') {
+          rethrow;
+        }
+        if (!_isActive || !await _confirmGameCompatibility()) {
+          _closeDialog();
+          return;
+        }
+        if (!_isActive) return;
+        setState(() => installingGameCompatibility = true);
+        await installGameCompatibility();
+        if (!_isActive) return;
+        setState(() => installingGameCompatibility = false);
+        instance = await launch();
+      }
       if (!_isActive) return;
       _gameEvents = instance.eventStream.listen(
         (e) {
@@ -127,6 +151,30 @@ class _MaximaStartGameDialogState extends State<MaximaStartGameDialog> {
       _handleLaunchError(error, stackTrace);
     }
   }
+
+  Future<bool> _confirmGameCompatibility() async =>
+      await showKyberDialog<bool>(
+        context: context,
+        builder: (context) => KyberContentDialog(
+          compact: true,
+          title: const Text('Battlefront II compatibility update'),
+          content: const Text(
+            'Download the executable Kyber supports from EA and save a '
+            'separate copy in your Battlefront II folder?',
+          ),
+          actions: [
+            KyberButton(
+              text: 'Cancel',
+              onPressed: () => Navigator.pop(context, false),
+            ),
+            KyberButton(
+              text: 'Download',
+              onPressed: () => Navigator.pop(context, true),
+            ),
+          ],
+        ),
+      ) ??
+      false;
 
   void _handleLaunchError(Object error, StackTrace stackTrace) {
     final showError = _isActive;
@@ -193,7 +241,11 @@ class _MaximaStartGameDialogState extends State<MaximaStartGameDialog> {
                 ),
               if (!updating)
                 Text(
-                  preloadingMods ? 'Preparing mods...' : 'Starting Game...',
+                  installingGameCompatibility
+                      ? 'Downloading Battlefront II compatibility files...'
+                      : preloadingMods
+                      ? 'Preparing mods...'
+                      : 'Starting Game...',
                   style: FluentTheme.of(context).typography.bodyLarge,
                 ),
             ],

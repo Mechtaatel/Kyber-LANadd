@@ -9,9 +9,10 @@ import 'package:kyber_cli/utils/services/level_declaration_service.dart';
 import 'package:kyber_cli/utils/windows_env.dart';
 import 'package:logging/logging.dart';
 
-InitializeRequest? _initializeRequest;
-
 class LauncherService extends LauncherCommonServiceBase {
+  LauncherService(this._initializeRequest);
+  final InitializeRequest _initializeRequest;
+
   @override
   Future<InitializeRequest> initialize(ServiceCall call, Empty request) {
     return Future.value(_initializeRequest);
@@ -61,37 +62,24 @@ class KyberGRPCServer {
 
   Server? _server;
 
-  InitializeRequest getInitializeRequest() {
-    final request = _initializeRequest;
-    if (request == null) {
-      throw Exception('Initialize request is not set');
-    }
-
-    return _initializeRequest!;
-  }
-
-  void setInitializeRequest(InitializeRequest request) {
-    _initializeRequest = request;
-  }
-
-  Future<void> start() async {
+  Future<void> start(InitializeRequest request) async {
     _logger.info('Starting gRPC server');
     _server = Server.create(
-      services: [LauncherService()],
+      services: [LauncherService(request)],
       codecRegistry: CodecRegistry(codecs: const [GzipCodec()]),
       errorHandler: (error, trace) {
         _logger.severe('An error occurred: $error', error, trace);
       },
     );
 
-    final port = await KyberNetworkHelper.findAvailablePort();
-    await _server?.serve(address: InternetAddress.loopbackIPv4, port: port);
+    await _server!.serve(address: InternetAddress.loopbackIPv4, port: 0);
+    final port = _server!.port!;
     Env.set('KYBER_LAUNCHER_PORT', port.toString());
 
     _logger.info('Server listening on port $port');
   }
 
-  void dispose() {
-    _server?.shutdown();
+  Future<void> dispose() async {
+    await _server?.shutdown();
   }
 }

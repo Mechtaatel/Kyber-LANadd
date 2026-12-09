@@ -25,10 +25,11 @@ class _AddServerDialogState extends State<AddServerDialog> {
 
   Future<void> submit() async {
     if (searching) return;
-    final endpoint = ServerEndpoint.tryParse(address.text);
+    final endpoint = ServerEndpoint.fromInput(address.text);
     if (endpoint == null) {
       setState(
-        () => error = 'Enter an IPv4 address and a UDP port from 1 to 65535.',
+        () => error =
+            'Enter an IP, a hostname, or a LAN invite. Ports must be 1 to 65535.',
       );
       return;
     }
@@ -60,7 +61,7 @@ class _AddServerDialogState extends State<AddServerDialog> {
   @override
   Widget build(BuildContext context) => KyberContentDialog(
     compact: true,
-    title: const Text('Add server by IP'),
+    title: const Text('Add server'),
     content: Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -68,7 +69,7 @@ class _AddServerDialogState extends State<AddServerDialog> {
           controller: address,
           autofocus: true,
           enabled: !searching,
-          placeholder: '192.168.0.155:25200',
+          placeholder: 'IP, hostname[:port], or LAN invite',
           onSubmitted: (_) => submit(),
         ),
         if (searching)

@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:isolate';
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -13,18 +12,20 @@ import 'package:kyber_launcher/features/download_manager/models/download_link_ty
     as dl;
 import 'package:kyber_launcher/features/download_manager/models/download_request.dart';
 import 'package:kyber_launcher/features/download_manager/services/download_orchestrator.dart';
+import 'package:kyber_launcher/features/kyber/providers/kyber_api_status_cubit.dart';
 import 'package:kyber_launcher/features/maxima/helper/maxima_helper.dart';
 import 'package:kyber_launcher/features/maxima/providers/maxima_cubit.dart';
-import 'package:kyber_launcher/features/mods/helper/mod_helper.dart';
 import 'package:kyber_launcher/features/mods/services/mod_service.dart';
 import 'package:kyber_launcher/features/nexusmods/services/nexusmods_service.dart';
 import 'package:kyber_launcher/features/server_browser/models/server_entry.dart';
+import 'package:kyber_launcher/features/server_browser/providers/server_list_cubit.dart';
 import 'package:kyber_launcher/features/server_browser/providers/server_browser_cubit.dart';
 import 'package:kyber_launcher/injection_container.dart';
 import 'package:kyber_launcher/main.dart';
 import 'package:logging/logging.dart';
 import 'package:path/path.dart';
 import 'package:protocol_handler/protocol_handler.dart';
+import 'package:win32_registry/win32_registry.dart';
 import 'package:window_manager/window_manager.dart';
 
 class ProtocolHelper {
@@ -36,15 +37,43 @@ class ProtocolHelper {
   ];
 
   static Future<void> register() async {
-    await protocolHandler.register(Strings.protocolName);
-    await protocolHandler.register('nxm');
+    for (final scheme in [Strings.protocolName, 'nxm']) {
+      if (!Platform.isWindows) {
+        await protocolHandler.register(scheme);
+        continue;
+      }
+      // The upstream Windows plugin leaves the executable path unquoted.
+      final key = CURRENT_USER.create('Software\\Classes\\$scheme');
+      try {
+        key.setValue('URL Protocol', const RegistryValue.string(''));
+        final command = key.create(r'shell\open\command');
+        try {
+          command.setValue(
+            '',
+            RegistryValue.string('"${Platform.resolvedExecutable}" "%1"'),
+          );
+        } finally {
+          command.close();
+        }
+      } finally {
+        key.close();
+      }
+    }
   }
 
-  static Future<void> initialize() async {
-    final initialUrl = await protocolHandler.getInitialUrl();
-    if (Preferences.general.setup && initialUrl != null) {
-      await ProtocolHelper.handleCall(initialUrl);
-    }
+  static final _initialUrl = protocolHandler.getInitialUrl();
+  static bool _initialHandled = false;
+
+  static Future<void> initialize({bool lanInvitesOnly = false}) async {
+    final initialUrl = await _initialUrl;
+    if (_initialHandled || !Preferences.general.setup || initialUrl == null)
+      return;
+    if (lanInvitesOnly &&
+        (!initialUrl.startsWith('kl://') ||
+            ServerEndpoint.fromInput(initialUrl) == null))
+      return;
+    _initialHandled = true;
+    await handleCall(initialUrl);
   }
 
   static Future<void> handleCall(String url) async {
@@ -126,7 +155,6 @@ class ProtocolHelper {
         }
 
         final modId = uri.pathSegments[1];
-        final fileId = uri.pathSegments.last;
         final service = sl.get<NexusModsService>();
         if (service.apiToken == null) {
           NotificationService.showNotification(
@@ -249,36 +277,48 @@ class ProtocolHelper {
     }
 
     router.goNamed('home');
-    final server = await sl
-        .get<KyberGRPCService>()
-        .serverBrowserClient
-        .getServer(ServerRequest(id: serverId));
-    if (!server.hasName()) {
-      Logger.root.severe('error: server not found');
-      return;
-    }
-
-    final context = shellNavigatorKey.currentContext;
-    if (context == null) {
-      Logger.root.severe('error: shellNavigator context is null');
-      return;
-    }
-
-    if (context.mounted) {
-      final entry = SingleServer(server: server);
-      context.read<ServerBrowserCubit>().selectServer(entry);
-
-      if (forceJoin) {
-        context.read<ServerBrowserCubit>().joinServer();
+    final context = navigatorKey.currentContext;
+    if (context == null) return;
+    final browser = context.read<ServerBrowserCubit>();
+    final Server server;
+    if (serverId.startsWith('lan:')) {
+      final endpoint = ServerEndpoint.fromInviteId(serverId);
+      if (endpoint == null) {
+        NotificationService.error(message: 'Invalid LAN server address.');
         return;
       }
-
-      final mods = server.mods;
-      if (mods.every((m) => ModHelper.isInstalled(m.name, m.version))) {
-        context.read<ServerBrowserCubit>().joinServer();
-      } else {
-        context.read<ServerBrowserCubit>().selectServer(entry);
+      final list = context.read<ServerListCubit>();
+      final reply = await list.findEndpoint(endpoint);
+      if (reply == null) {
+        NotificationService.error(message: 'No server replied at $endpoint.');
+        return;
       }
+      if (list.localOnly && !reply.isLanOnly) {
+        NotificationService.error(
+          message: 'This server requires a Kyber sign-in.',
+        );
+        return;
+      }
+      if (!context.mounted) return;
+      if (reply.isLanOnly && !context.read<MaximaCubit>().state.loggedIn) {
+        context.read<LightswitchCubit>().enableLanMode();
+      }
+      await list.rememberEndpoint(endpoint, reply);
+      server = reply;
+    } else {
+      server = await sl.get<KyberGRPCService>().serverBrowserClient.getServer(
+        ServerRequest(id: serverId),
+      );
+      if (!server.hasName()) {
+        NotificationService.error(message: 'Server not found.');
+        return;
+      }
+    }
+    if (!context.mounted) return;
+    browser.selectServer(SingleServer(server: server));
+    if (!server.requiresPassword &&
+        (browser.hasAllRequiredMods(server) || (!server.isLan && forceJoin))) {
+      await browser.joinServer(server: server);
     }
   }
 }

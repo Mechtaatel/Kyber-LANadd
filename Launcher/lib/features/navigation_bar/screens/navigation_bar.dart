@@ -69,6 +69,7 @@ class _NavigationBarState extends State<NavigationBar>
     Timer.run(() async {
       if (!context.read<StatusCubit>().state.initialized) return;
       await AppInitializationService.initialize(context);
+      await ProtocolHelper.initialize(lanInvitesOnly: true);
     });
   }
 

@@ -184,7 +184,7 @@ try {
         if ($dartSources | Where-Object LastWriteTimeUtc -GT $cliExecutableTime | Select-Object -First 1) {
             throw 'Linux CLI source is newer than the bundled executable; rerun with -RebuildCli.'
         }
-        $rustSources = Get-ChildItem -Path (Join-Path $repo 'CLI\rust\src'),
+        $rustSources = Get-ChildItem -Path (Join-Path $repo 'CLI\rust\src'), (Join-Path $repo 'Packages\kyber_compatibility'),
             (Join-Path $repo 'CLI\hook'), (Join-Path $repo 'CLI\patches'),
             (Join-Path $repo 'CLI\ThirdParty\Maxima\maxima-lib\src') -Recurse -File
         $rustSources += Get-Item -LiteralPath (Join-Path $repo 'CLI\rust\Cargo.toml'),

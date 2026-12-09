@@ -138,7 +138,7 @@ class _HeaderBar extends StatelessWidget {
             ),
             const SizedBox(width: 6),
             Tooltip(
-              message: 'Add server by IP',
+              message: 'Add server by IP, hostname, or invite',
               child: SizedBox(
                 width: 40,
                 child: KyberTabBar(

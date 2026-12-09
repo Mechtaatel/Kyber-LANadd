@@ -35,40 +35,47 @@ struct NativeChunkInfo
     int32_t fileIndex;
 };
 
-struct NativeLayoutManifest
+struct NativeLayoutHeader
 {
-    int32_t fileCount;
-    int32_t bundleCount;
-    int32_t chunksCount;
-    LayoutManifest::FileInfo fileInfo[1097786];
-    NativeBundleInfo bundleInfo[4777];
-    NativeChunkInfo chunkInfo[180913];
+    uint32_t fileCount;
+    uint32_t bundleCount;
+    uint32_t chunkCount;
 };
 #pragma pack(pop)
 
-void LayoutManifest::Load(uint8_t* data, uint32_t size)
+bool LayoutManifest::Load(const uint8_t* data, uint32_t size)
 {
-    NativeLayoutManifest* native = reinterpret_cast<NativeLayoutManifest*>(data);
-
-    uint32_t fileCount = native->fileCount;
-    uint32_t bundleCount = native->bundleCount;
-    uint32_t chunksCount = native->chunksCount;
-
-    m_fileInfo.reserve(fileCount);
-    for (int i = 0; i < fileCount; i++)
+    if (data == nullptr || size < sizeof(NativeLayoutHeader))
     {
-        m_fileInfo.push_back(native->fileInfo[i]);
+        return false;
     }
 
-    for (int i = 0; i < bundleCount; i++)
+    NativeLayoutHeader header;
+    std::memcpy(&header, data, sizeof(header));
+    const auto filesSize = uint64_t{header.fileCount} * sizeof(FileInfo);
+    const auto bundlesSize = uint64_t{header.bundleCount} * sizeof(NativeBundleInfo);
+    const auto chunksSize = uint64_t{header.chunkCount} * sizeof(NativeChunkInfo);
+    if (sizeof(header) + filesSize + bundlesSize + chunksSize > size)
     {
-        NativeBundleInfo& nativeBundle = native->bundleInfo[i];
+        return false;
+    }
+
+    const auto* files = data + sizeof(header);
+    const auto* bundles = reinterpret_cast<const NativeBundleInfo*>(files + filesSize);
+    const auto* chunks = reinterpret_cast<const NativeChunkInfo*>(files + filesSize + bundlesSize);
+
+    m_fileInfo.resize(header.fileCount);
+    if (filesSize != 0)
+    {
+        std::memcpy(m_fileInfo.data(), files, static_cast<size_t>(filesSize));
+    }
+
+    for (uint32_t i = 0; i < header.bundleCount; ++i)
+    {
+        const NativeBundleInfo& nativeBundle = bundles[i];
 
         BundleInfo info;
         info.hash = nativeBundle.hash;
-
-        int32_t startIndex = nativeBundle.startIndex;
-        int32_t count = nativeBundle.count;
 
         auto& vanillaBundleEntry = g_bundleMerger->GetBundleEntries()[info.hash];
         info.files.reserve(vanillaBundleEntry.files.size());
@@ -83,9 +90,13 @@ void LayoutManifest::Load(uint8_t* data, uint32_t size)
         m_bundleInfo[info.hash] = info;
     }
 
-    for (int i = 0; i < chunksCount; i++)
+    for (uint32_t i = 0; i < header.chunkCount; ++i)
     {
-        NativeChunkInfo& nativeChunk = native->chunkInfo[i];
+        const NativeChunkInfo& nativeChunk = chunks[i];
+        if (nativeChunk.fileIndex < 0 || static_cast<uint32_t>(nativeChunk.fileIndex) >= header.fileCount)
+        {
+            return false;
+        }
 
         ChunkInfo info;
         info.guid = nativeChunk.guid;
@@ -95,7 +106,8 @@ void LayoutManifest::Load(uint8_t* data, uint32_t size)
         m_chunkGuids[info.guid] = info;
     }
 
-    KYBER_LOG(Info, "[ModLoader] Loaded layout manifest " << fileCount << " " << bundleCount << " " << chunksCount);
+    KYBER_LOG(Info, "[ModLoader] Loaded layout manifest " << header.fileCount << " " << header.bundleCount << " " << header.chunkCount);
+    return true;
 }
 
 int GetCatalogIndex(int value)
@@ -318,10 +330,15 @@ void ProcessManifestHk(CasFileMap* fileMap, uint8_t* manifestBuf)
     uint8_t** data = reinterpret_cast<uint8_t**>(manifestBuf + 0x28);
     uint32_t* size = reinterpret_cast<uint32_t*>(manifestBuf + 0x30);
 
-    KYBER_LOG(Info, "[ModLoader] Loading layout manifest size " << size);
+    KYBER_LOG(Info, "[ModLoader] Loading layout manifest size " << *size);
 
     LayoutManifest* manifest = new (FB_STATIC_ARENA) LayoutManifest();
-    manifest->Load(*data, *size);
+    if (!manifest->Load(*data, *size))
+    {
+        KYBER_LOG(Error, "[ModLoader] Invalid layout manifest; keeping the original game data");
+        trampoline(fileMap, manifestBuf);
+        return;
+    }
     g_manifestMerger->Merge(*manifest);
     std::vector<uint8_t> modified = manifest->Save();
 

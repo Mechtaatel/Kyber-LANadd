@@ -1,7 +1,6 @@
-use std::{path::PathBuf, time::Instant};
+use std::path::PathBuf;
 
 use anyhow::bail;
-use lazy_static::lazy_static;
 
 #[cfg(windows)]
 use maxima::{
@@ -14,7 +13,7 @@ use maxima::{
 };
 use log::{debug, error, info, warn, LevelFilter};
 use maxima::core::auth::context::AuthContext;
-use maxima::core::auth::login::{begin_oauth_login_flow, manual_login};
+use maxima::core::auth::login::begin_oauth_login_flow;
 use maxima::core::auth::{nucleus_auth_exchange, nucleus_token_exchange, TokenResponse};
 use maxima::core::clients::JUNO_PC_CLIENT_ID;
 use maxima::core::{launch, LockedMaxima, Maxima, MaximaEvent, MaximaOptionsBuilder};
@@ -22,7 +21,6 @@ use maxima::core::launch::{LaunchMode, LaunchOptions};
 use maxima::core::service_layer::ServiceUserGameProduct;
 use maxima::util::native::module_path;
 use maxima::util::registry::read_game_path;
-use regex::Regex;
 use tokio::net::TcpListener;
 use crate::frb_generated::StreamSink;
 use reqwest::{redirect, Client, Url};
@@ -50,9 +48,6 @@ pub struct ServicePlayer {
     pub relationship: String,
 }
 
-lazy_static! {
-    static ref MANUAL_LOGIN_PATTERN: Regex = Regex::new(r"^(.*):(.*)$").unwrap();
-}
 static mut _maxima: Option<LockedMaxima> = None;
 
 async fn create_maxima_instance(is_dummy: bool) {
@@ -97,6 +92,25 @@ pub async fn lsx_get_event_stream(pid: u32, game_sink: StreamSink<String>) {
     }
 }
 
+#[path = "../../../../Packages/kyber_compatibility/executable.rs"]
+mod game_executable;
+
+pub async fn patch_game_exe(game_dir: String) -> anyhow::Result<()> {
+    use maxima::content::ContentService;
+
+    let directory = tokio::fs::canonicalize(game_dir).await?;
+    if !directory.join(game_executable::BFII_EXE).is_file() {
+        bail!("Battlefront II was not found in {}", directory.display());
+    }
+    let mut maxima = maxima().lock().await;
+    let offer_id = maxima.mut_library().game_by_base_slug("star-wars-battlefront-2").await?
+        .ok_or_else(|| anyhow::anyhow!("Battlefront II is not in this EA account's library"))?
+        .offer_id().to_owned();
+    let service = ContentService::new(maxima.auth_storage().clone());
+    drop(maxima);
+    game_executable::install_compatibility(service, &offer_id, &directory).await
+}
+
 pub async fn start_game(
     game_slug: String,
     game_path_override: Option<String>,
@@ -105,57 +119,74 @@ pub async fn start_game(
     pass: Option<String>,
 ) -> anyhow::Result<u32> {
     let maxima_arc = maxima().clone();
+    {
+        let mut maxima = maxima_arc.lock().await;
+        maxima.update().await;
+        if maxima.playing().is_some() {
+            bail!("A Battlefront II process is already active. Close it before starting again.");
+        }
+    }
+
 
     let dummy_user = maxima().lock().await.dummy_local_user();
-    let launch_option = if dummy_user {
-        LaunchMode::OnlineOffline(1035052.to_string(), user.unwrap(), pass.unwrap())
-    } else {
-        let offer_id = {
-            let mut maxima = maxima_arc.lock().await;
-            let game = maxima.mut_library().game_by_base_slug(&game_slug).await;
-            if game.is_err() {
-                bail!(game.err().unwrap().to_string());
-            }
-
-            let game = game?;
-            if game.is_none() {
-                bail!("Game not found");
-            }
-
-            let game = game.unwrap();
-            game.offer_id().to_owned()
+    let (launch_option, executable) = if dummy_user {
+        let (Some(user), Some(pass)) = (user, pass) else {
+            bail!("EA credentials are required for an unattended launch");
         };
-
-        LaunchMode::Online(offer_id)
+        let executable = game_path_override.ok_or_else(|| anyhow::anyhow!("Set --game-path to the Battlefront II executable"))?;
+        (LaunchMode::OnlineOffline(1035052.to_string(), user, pass), PathBuf::from(executable))
+    } else {
+        let offer = {
+            let mut maxima = maxima_arc.lock().await;
+            maxima.mut_library().game_by_base_slug(&game_slug).await?
+                .ok_or_else(|| anyhow::anyhow!("Game not found"))?.to_owned()
+        };
+        let executable = match game_path_override {
+            Some(path) => PathBuf::from(path),
+            None => offer.execute_path(false).await?,
+        };
+        (LaunchMode::Online(offer.offer_id().to_owned()), executable)
     };
 
+    let executable = game_executable::supported_game_path(&executable).await.map_err(|error| {
+        if error.to_string() == "KYBER_GAME_COMPATIBILITY_REQUIRED" {
+            anyhow::anyhow!("Update Battlefront II, then run kyber_cli patch_game --game-path <game-directory>")
+        } else {
+            error
+        }
+    })?;
     launch::start_game(maxima_arc.clone(), launch_option, LaunchOptions {
-        path_override: game_path_override,
+        path_override: Some(executable.into_os_string().into_string().map_err(|_| anyhow::anyhow!("Invalid game path"))?),
         arguments: game_args.unwrap_or_default(),
         cloud_saves: false,
     }).await?;
 
-    loop {
-        let mut maxima = maxima_arc.lock().await;
-
-        for event in maxima.consume_pending_events() {
-            match event {
-                MaximaEvent::ReceivedLSXRequest(pid, request) => {
+    // Maxima's launch call spawns the bootstrap process. It may quit or
+    // hang before the game sends the LSX handshake, so wait only at startup.
+    let wait_for_handshake = async {
+        loop {
+            let mut maxima = maxima_arc.lock().await;
+            for event in maxima.consume_pending_events() {
+                if let MaximaEvent::ReceivedLSXRequest(pid, request) = event {
                     let name: &'static str = request.into();
-                    if name != "ChallengeResponse" {
-                        continue;
+                    if name == "ChallengeResponse" {
+                        debug!("Received ChallengeResponse from LSX for PID {}!", pid);
+                        return Ok(pid);
                     }
-
-                    debug!("Received ChallengeResponse from LSX for PID {}!", pid);
-                    return Ok(pid);
-                },
-                _ => (),
+                }
             }
-        }
 
-        drop(maxima);
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+            maxima.update().await;
+            if maxima.playing().is_none() {
+                bail!("Battlefront II exited before the EA/Maxima handshake");
+            }
+            drop(maxima);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(90), wait_for_handshake)
+        .await
+        .map_err(|_| anyhow::anyhow!("Battlefront II did not complete the EA/Maxima handshake within 90 seconds"))?
 }
 
 fn is_maxima_running() -> bool {
@@ -166,20 +197,9 @@ async fn login(login_override: Option<String>) -> anyhow::Result<TokenResponse> 
     let mut auth_context = AuthContext::new()?;
 
     if let Some(access_token) = &login_override {
-        let access_token = if let Some(captures) = MANUAL_LOGIN_PATTERN.captures(&access_token) {
-            let persona = &captures[1];
-            let password = &captures[2];
-
-            let login_result = manual_login(persona, password).await;
-            if login_result.is_err() {
-                bail!("Login failed: {}", login_result.err().unwrap().to_string());
-            }
-
-            login_result?
-        } else {
-            access_token.to_owned()
-        };
-
+        if access_token.contains(':') {
+            bail!("Password login is unavailable for start_game. Use EA sign-in or an EA access token.");
+        }
         auth_context.set_access_token(&access_token);
         let code = nucleus_auth_exchange(&auth_context, JUNO_PC_CLIENT_ID, "code").await?;
         auth_context.set_code(&code);
@@ -271,10 +291,25 @@ pub async fn login_with_token(token: String) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn download_game(download_path: String, progress_sink: StreamSink<(usize, usize)>) -> anyhow::Result<()> {
-    
+pub async fn download_game(
+    download_path: String,
+    progress_sink: StreamSink<(usize, usize)>,
+) -> anyhow::Result<()> {
+    // FRB delivers the Rust return value on a separate port from the progress
+    // stream. Report failures through the stream that the Dart caller awaits.
+    if let Err(error) = download_game_with_progress(download_path, &progress_sink).await {
+        let _ = progress_sink.add_error(error);
+    }
+    Ok(())
+}
+
+async fn download_game_with_progress(
+    download_path: String,
+    progress_sink: &StreamSink<(usize, usize)>,
+) -> anyhow::Result<()> {
+
     let mut maxima_c = maxima().lock().await;
-    {
+    let offer_id = {
         let game = maxima_c.mut_library().game_by_base_slug("star-wars-battlefront-2").await;
         if game.is_err() {
             bail!(game.err().unwrap().to_string())
@@ -302,48 +337,38 @@ pub async fn download_game(download_path: String, progress_sink: StreamSink<(usi
 
         let path = PathBuf::from(download_path);
         if !path.is_absolute() {
-            error!("Path {:?} is not absolute.", path);
-            return Ok(());
+            bail!("Download path must be absolute");
         }
 
         let game = QueuedGameBuilder::default()
-            .offer_id(offer_id)
+            .offer_id(offer_id.clone())
             .build_id(build.build_id().to_owned())
             .path(path.clone())
             .build()?;
 
-        let start_time = Instant::now();
         maxima_c.content_manager().install_now(game).await?;
-    }
-
+        offer_id
+    };
     drop(maxima_c);
 
     loop {
-        let mut x = maxima().lock().await;
-
-        for event in x.consume_pending_events() {
-            match event {
-                MaximaEvent::ReceivedLSXRequest(_pid, _request) => (),
-                _ => {}
-            }
+        let mut maxima_c = maxima().lock().await;
+        maxima_c.update().await;
+        if maxima_c.consume_pending_events().into_iter().any(
+            |event| matches!(event, MaximaEvent::InstallFinished(id) if id == offer_id),
+        ) {
+            return Ok(());
         }
-
-        x.update().await;
-
-        if let Some(downloader) = x.content_manager().current() {
-            let current = downloader.bytes_downloaded();
-            let total = downloader.bytes_total();
-
-            progress_sink.add((current, total)).unwrap();
-        } else {
-            break;
+        let Some(downloader) = maxima_c.content_manager().current() else {
+            bail!("Download ended without an installation completion event");
+        };
+        let total = downloader.bytes_total();
+        if total > 0 && progress_sink.add((downloader.bytes_downloaded(), total)).is_err() {
+            return Ok(());
         }
-
-        drop(x);
+        drop(maxima_c);
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-
-    Ok(())
 }
 
 #[frb(sync)]

@@ -1,6 +1,6 @@
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/material.dart' as mt;
-import 'package:flutter/services.dart';
+import 'package:flutter/services.dart' show TextInputAction;
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:grpc/grpc.dart';
 import 'package:intl/intl.dart';
@@ -11,6 +11,7 @@ import 'package:kyber_launcher/features/kyber/helper/kyber_server_helper.dart';
 import 'package:kyber_launcher/features/maxima/providers/maxima_cubit.dart';
 import 'package:kyber_launcher/features/mod_browser/screens/mod_details.dart';
 import 'package:kyber_launcher/features/server_browser/dialogs/join_server_dialog.dart';
+import 'package:kyber_launcher/features/server_browser/helpers/server_browser_helper.dart';
 import 'package:kyber_launcher/features/server_browser/models/server_entry.dart';
 import 'package:kyber_launcher/features/server_browser/widgets/server_list/server_list_header.dart';
 import 'package:kyber_launcher/features/server_moderation/dialogs/moderation_ban_dialog.dart';
@@ -172,23 +173,12 @@ class _ServerModerationState extends State<ServerModeration> {
                               children: [
                                 KyberButton(
                                   text: 'COPY LINK',
-                                  onPressed: () {
-                                    final uri = Uri(
-                                      scheme: 'https',
-                                      host: 'api.prod.kyber.gg',
-                                      path: 'redirect',
-                                      queryParameters: {
-                                        'target':
-                                            'join_server?server_id=${state.server?.id}',
-                                      },
-                                    );
-                                    Clipboard.setData(
-                                      .new(text: uri.toString()),
-                                    );
-                                    NotificationService.info(
-                                      message: 'Copied to clipboard!',
-                                    );
-                                  },
+                                  onPressed: state.server == null
+                                      ? null
+                                      : () => ServerBrowserHelper.copyInvite(
+                                          context,
+                                          state.server!,
+                                        ),
                                 ),
                               ],
                             ),

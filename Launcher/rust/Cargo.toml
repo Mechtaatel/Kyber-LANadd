@@ -19,6 +19,10 @@ flutter_logger = "0.6.1"
 tar = "0.4.43"
 zip = { version = "=2.4.2", features = ["deflate"], default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+ring = "0.17"
+tempfile = "3"
+
 [patch.crates-io]
 pelite = { git = 'https://github.com/lifegpc/pelite.git' }
 async-compression = { git = 'https://github.com/ArmchairDevelopers/async-compression.git' }

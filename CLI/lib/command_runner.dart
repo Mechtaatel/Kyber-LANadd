@@ -9,6 +9,7 @@ import 'package:kyber/kyber.dart';
 import 'package:kyber_cli/commands/download_game.dart';
 import 'package:kyber_cli/commands/get_ea_token.dart';
 import 'package:kyber_cli/commands/get_token.dart';
+import 'package:kyber_cli/commands/patch_game.dart';
 import 'package:kyber_cli/commands/start_game.dart';
 import 'package:kyber_cli/commands/start_server_command.dart';
 import 'package:kyber_cli/gen/api/archive.dart';
@@ -58,11 +59,12 @@ class KyberCliCommandRunner extends CompletionCommandRunner<int> {
       )
       ..addFlag('debug', help: 'Enable debug mode. Logs all maxima events.');
 
-    addCommand(StartServerCommand(logger: _logger, logStream: mxLogs));
+    addCommand(StartServerCommand(logger: _logger));
     addCommand(StartGameCommand(logger: _logger));
     addCommand(GetTokenCommand(logger: _logger));
     addCommand(GetEATokenCommand(logger: _logger));
     addCommand(SetupServerCommand(logger: _logger));
+    addCommand(PatchGameCommand(logger: _logger));
   }
 
   @override
@@ -84,6 +86,7 @@ class KyberCliCommandRunner extends CompletionCommandRunner<int> {
 
       mxLogs.listen((event) {
         final loggerName = event.lbl.isEmpty ? 'root' : event.lbl;
+        if (event.msg.contains('Got Denuvo Token:')) return;
         final message = '[$loggerName] - ${event.msg}';
         switch (event.logLevel) {
           case mx.Level.debug:
@@ -108,7 +111,7 @@ class KyberCliCommandRunner extends CompletionCommandRunner<int> {
           topLevelResults.command?.name == 'start_server' &&
               topLevelResults.command?['lan'] == true;
 
-      const skipCommands = ['get_token', 'get_ea_token'];
+      const skipCommands = ['get_token', 'get_ea_token', 'patch_game'];
       if (!skipCommands.contains(topLevelResults.command?.name)) {
         Env.set('MAXIMA_DISABLE_QRC', '1');
       }
@@ -118,14 +121,16 @@ class KyberCliCommandRunner extends CompletionCommandRunner<int> {
 
       if (topLevelResults.command != null &&
           !topLevelResults.arguments.contains('--help')) {
-        if (!lanOnly &&
+        final isLaunch = [
+          'start_server',
+          'start_game',
+        ].contains(topLevelResults.command!.name);
+        if (isLaunch &&
+            topLevelResults.command!['module-path'] == null &&
+            !lanOnly &&
             !FileHelper.hasPinnedLanModule &&
             !topLevelResults.arguments.contains('--skip-updates') &&
-            !Platform.isLinux &&
-            [
-              'start_server',
-              'start_game',
-            ].contains(topLevelResults.command!.name)) {
+            !Platform.isLinux) {
           final userBranch =
               (Platform.environment['KYBER_MODULE_CHANNEL'] ??
                       topLevelResults.command!['module-branch'])
@@ -234,7 +239,13 @@ class KyberCliCommandRunner extends CompletionCommandRunner<int> {
         ..detail('  Command: ${commandResult.name}')
         ..detail('    Command options:');
       for (final option in commandResult.options) {
-        if (commandResult.wasParsed(option)) {
+        if (commandResult.wasParsed(option) &&
+            !const {
+              'credentials',
+              'token',
+              'server-password',
+              'game-args',
+            }.contains(option)) {
           _logger.detail('    - $option: ${commandResult[option]}');
         }
       }

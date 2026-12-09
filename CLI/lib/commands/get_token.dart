@@ -1,17 +1,12 @@
-import 'dart:async';
-
 import 'package:args/command_runner.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge.dart';
 import 'package:kyber/kyber.dart';
 import 'package:kyber_cli/command_runner.dart';
 import 'package:kyber_cli/gen/api/maxima.dart';
-import 'package:kyber_cli/utils/windows_env.dart';
 import 'package:mason_logger/mason_logger.dart';
 
 class GetTokenCommand extends Command<int> {
-  GetTokenCommand({
-    required Logger logger,
-  }) : _logger = logger;
+  GetTokenCommand({required Logger logger}) : _logger = logger;
 
   @override
   String get description => '''
@@ -31,7 +26,9 @@ class GetTokenCommand extends Command<int> {
       player = await loginFlow();
     } catch (e) {
       if (e is PanicException || e is AnyhowException) {
-        final err = e is PanicException ? e.message : (e as AnyhowException).message;
+        final err = e is PanicException
+            ? e.message
+            : (e as AnyhowException).message;
         if (err.contains('unknown variant `NO_SUCH_USER`')) {
           _logger.err('Login failed: The specified user does not exist');
         } else {
@@ -46,12 +43,19 @@ class GetTokenCommand extends Command<int> {
 
     _logger.success('Logged in as ${player.displayName}.');
 
-    final authToken = await getAuthToken();
+    try {
+      final authToken = await getAuthToken();
 
-    final kToken = await sl.get<KyberGRPCService>().getAuthToken(authToken);
+      final kToken = await sl.get<KyberGRPCService>().getAuthToken(authToken);
 
-    _logger.info('Kyber auth token: $kToken');
-
+      if (kToken.trim().isEmpty) throw StateError('Empty authentication token');
+      _logger.info('Kyber auth token: $kToken');
+    } on Object catch (error) {
+      _logger.err(
+        'Could not obtain an authentication token (${error.runtimeType}).',
+      );
+      return ExitCode.unavailable.code;
+    }
     return ExitCode.success.code;
   }
 }

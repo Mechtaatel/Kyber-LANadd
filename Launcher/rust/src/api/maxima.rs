@@ -324,61 +324,108 @@ pub async fn check_game_installation() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+#[path = "../../../../Packages/kyber_compatibility/executable.rs"]
+mod game_executable;
+
+async fn installed_game_offer(game_slug: &str) -> anyhow::Result<maxima::core::library::OwnedOffer> {
+    let mut maxima = maxima().lock().await;
+    let game = maxima.mut_library().game_by_base_slug(game_slug).await?
+        .ok_or_else(|| anyhow::anyhow!("Game not found"))?;
+    if !game.is_installed().await {
+        bail!("Game not installed");
+    }
+    Ok(game.to_owned())
+}
+
+pub async fn install_game_compatibility() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        use maxima::content::ContentService;
+
+        let offer = installed_game_offer("star-wars-battlefront-2").await?;
+        let original = offer.execute_path(false).await?;
+        let directory = original.parent().ok_or_else(|| anyhow::anyhow!("Game folder not found"))?;
+        let service = ContentService::new(maxima().lock().await.auth_storage().clone());
+        let installed = offer.installed_version().await?;
+        let builds = service.available_builds(offer.offer_id()).await?;
+        if let Some(latest) = builds.live_build().and_then(|b| b.game_version().as_ref()) {
+            if &installed != latest {
+                bail!("Update Battlefront II in Steam, EA app, or Epic (installed: {installed}, latest: {latest}), then try again.");
+            }
+        }
+        game_executable::install_compatibility(service, offer.offer_id(), directory).await
+    }
+    #[cfg(not(windows))]
+    bail!("This launcher installs game compatibility on Windows");
+}
+
 pub async fn start_game(
     game_slug: String,
     game_path_override: Option<String>,
     game_args: Option<Vec<String>>,
 ) -> anyhow::Result<u32> {
     let maxima_arc = maxima().clone();
-
-    let offer_id = {
+    {
         let mut maxima = maxima_arc.lock().await;
-        let game = maxima.mut_library().game_by_base_slug(&game_slug).await;
-        if game.is_err() {
-            bail!(game.err().unwrap())
+        maxima.update().await;
+        if maxima.playing().is_some() {
+            bail!("A Battlefront II process is already active. Close it before starting again.");
         }
+    }
 
-        let game = game?;
-        if game.is_none() {
-            bail!("Game not found");
-        }
 
-        let game = game.unwrap();
-        if !game.is_installed().await {
-            bail!("Game not installed");
-        }
+    let offer = installed_game_offer(&game_slug).await?;
 
-        game.offer_id().to_owned()
+    #[cfg(windows)]
+    let game_path_override = if game_slug == "star-wars-battlefront-2" {
+        let executable = match game_path_override {
+            Some(path) => std::path::PathBuf::from(path),
+            None => offer.execute_path(false).await?,
+        };
+        let path = game_executable::supported_game_path(&executable).await?;
+        Some(path.into_os_string().into_string().map_err(|_| anyhow::anyhow!("Invalid game path"))?)
+    } else {
+        game_path_override
     };
 
-    // TODO: re-enable cloud-saves (@headassbtw please fix)
-    launch::start_game(maxima_arc.clone(), LaunchMode::Online(offer_id), LaunchOptions {
-        path_override: game_path_override,
-        arguments: game_args.unwrap_or_default(),
-        cloud_saves: false,
-    }).await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        launch::start_game(maxima_arc.clone(), LaunchMode::Online(offer.offer_id().to_owned()), LaunchOptions {
+            path_override: game_path_override,
+            arguments: game_args.unwrap_or_default(),
+            cloud_saves: false,
+        }),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("EA/Maxima did not finish preparing the game within 60 seconds"))??;
 
-    loop {
-        let mut maxima = maxima_arc.lock().await;
-        for event in maxima.consume_pending_events() {
-            match event {
-                MaximaEvent::ReceivedLSXRequest(pid, request) => {
+    // Maxima's launch call spawns the bootstrap process. It may quit or
+    // hang before the game sends the LSX handshake, so wait only at startup.
+    let wait_for_handshake = async {
+        loop {
+            let mut maxima = maxima_arc.lock().await;
+            for event in maxima.consume_pending_events() {
+                if let MaximaEvent::ReceivedLSXRequest(pid, request) = event {
                     let name: &'static str = request.into();
-                    if name != "ChallengeResponse" {
-                        continue;
+                    if name == "ChallengeResponse" {
+                        debug!("Received ChallengeResponse from LSX for PID {}!", pid);
+                        return Ok(pid);
                     }
-
-                    debug!("Received ChallengeResponse from LSX for PID {}!", pid);
-
-                    return Ok(pid);
                 }
-                _ => (),
             }
-        }
 
-        drop(maxima);
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+            maxima.update().await;
+            if maxima.playing().is_none() {
+                bail!("Battlefront II exited before the EA/Maxima handshake");
+            }
+            drop(maxima);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(90), wait_for_handshake)
+        .await
+        .map_err(|_| anyhow::anyhow!("Battlefront II did not complete the EA/Maxima handshake within 90 seconds"))?
 }
 
 fn is_maxima_running() -> bool {
